@@ -1,0 +1,210 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-14T12:13:00+08:00",
+  "title": "Design System: AIRSS",
+  "extensions": {
+    "colorMeta": {
+      "primary": {
+        "role": "primary",
+        "displayName": "Instrument Blue",
+        "canonical": "#1677ff",
+        "tonalRamp": ["#0b2a5c", "#0e3f8a", "#1256b8", "#166fe0", "#1677ff", "#4a94ff", "#86b6ff", "#c9dcff"]
+      },
+      "surface": {
+        "role": "neutral",
+        "displayName": "Paper",
+        "canonical": "#fbfbfc",
+        "tonalRamp": ["#14161a", "#33373f", "#565b66", "#8d929c", "#c4c7ce", "#e2e4e8", "#f1f2f4", "#fbfbfc"]
+      },
+      "surface-raised": {
+        "role": "neutral",
+        "displayName": "Raised",
+        "canonical": "#ffffff",
+        "tonalRamp": ["#171a1f", "#343941", "#5a606b", "#8f95a0", "#c6c9d0", "#e4e6ea", "#f2f3f5", "#ffffff"]
+      },
+      "surface-sunken": {
+        "role": "neutral",
+        "displayName": "Sunken",
+        "canonical": "#f1f2f4",
+        "tonalRamp": ["#101317", "#2d323a", "#4c525d", "#7c828e", "#adb2bc", "#d3d6dc", "#e5e7eb", "#f1f2f4"]
+      },
+      "border-subtle": {
+        "role": "neutral",
+        "displayName": "Hairline",
+        "canonical": "#e5e7eb",
+        "tonalRamp": ["#0c0e11", "#282d35", "#454b56", "#6e7480", "#9aa0aa", "#c3c7ce", "#d9dce1", "#e5e7eb"]
+      },
+      "text-primary": {
+        "role": "neutral",
+        "displayName": "Ink",
+        "canonical": "#14161a",
+        "tonalRamp": ["#000000", "#0a0c10", "#14161a", "#33373f", "#5a606b", "#8f95a0", "#c6c9d0", "#eef0f4"]
+      },
+      "text-secondary": {
+        "role": "neutral",
+        "displayName": "Slate",
+        "canonical": "#495163",
+        "tonalRamp": ["#141821", "#252a36", "#38404f", "#495163", "#6b7385", "#949cad", "#bfc6d2", "#dde2ea"]
+      },
+      "text-muted": {
+        "role": "neutral",
+        "displayName": "Muted",
+        "canonical": "#5c6474",
+        "tonalRamp": ["#1a1e26", "#2b303b", "#3c4351", "#4c5362", "#5c6474", "#7c8493", "#aab2c0", "#d2d7df"]
+      }
+    },
+    "typographyMeta": {
+      "display": {
+        "displayName": "Editorial Serif Display",
+        "purpose": "首屏大标题与页面主标题；旧式衬线 + CJK 宋体，不用系统 display sans。"
+      },
+      "body": {
+        "displayName": "System Sans Body",
+        "purpose": "UI 文本与长中文列表；扫描效率优先，measure 65–75ch。"
+      },
+      "label": {
+        "displayName": "Meta Label",
+        "purpose": "元数据、角标、时间戳；不 uppercase、不做 eyebrow。"
+      }
+    },
+    "shadows": [
+      {
+        "name": "drawer-foreground",
+        "value": "10px 0 35px -5px rgba(0, 0, 0, 0.18)",
+        "purpose": "仅移动端抽屉滑入时区分前景与遮罩；其余表面无阴影。"
+      }
+    ],
+    "motion": [
+      {
+        "name": "ease-out",
+        "value": "cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "唯一的指数 ease-out，用于所有状态切换与入场。"
+      },
+      {
+        "name": "ease-in-out",
+        "value": "cubic-bezier(0.4, 0, 0.2, 1)",
+        "purpose": "ds-loading 呼吸与主题背景过渡。"
+      },
+      {
+        "name": "duration-fast",
+        "value": "120ms",
+        "purpose": "即时反馈；exit 快于 enter。"
+      },
+      {
+        "name": "duration-normal",
+        "value": "200ms",
+        "purpose": "状态切换（color / bg / border / opacity）。"
+      },
+      {
+        "name": "duration-smooth",
+        "value": "320ms",
+        "purpose": "移动端视图滑入 / 主题背景过渡。"
+      },
+      {
+        "name": "duration-focal",
+        "value": "560ms",
+        "purpose": "唯一被设计过的入场瞬间。"
+      }
+    ],
+    "breakpoints": [
+      { "name": "mobile", "value": "1024px" },
+      { "name": "narrow", "value": "1280px" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "主操作：强调色底、白字、8px 方角；hover 降透明度，disabled 半透明，不做上浮或缩放。",
+      "html": "<button class=\"ds-btn-primary\">登录</button>",
+      "css": ".ds-btn-primary { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 10px 16px; background: var(--primary-color, #1677ff); color: var(--bg-surface-raised, #ffffff); font-family: var(--font-sans, sans-serif); font-size: 14px; font-weight: 600; border: none; border-radius: var(--radius-md, 8px); cursor: pointer; transition: opacity 200ms cubic-bezier(0.16,1,0.3,1); } .ds-btn-primary:hover { opacity: 0.9; } .ds-btn-primary:focus-visible { outline: 2px solid var(--primary-color, #1677ff); outline-offset: 2px; } .ds-btn-primary:disabled { opacity: 0.4; cursor: not-allowed; }"
+    },
+    {
+      "name": "Secondary / Ghost Button",
+      "kind": "button",
+      "refersTo": "button-primary-hover",
+      "description": "次级操作：raised 底 + 中性描边，hover 把文字与描边转为强调色。",
+      "html": "<button class=\"ds-btn-ghost\">取消</button>",
+      "css": ".ds-btn-ghost { padding: 8px 12px; background: var(--bg-surface-raised, #ffffff); color: var(--text-secondary, #495163); font-family: var(--font-sans, sans-serif); font-size: 13px; font-weight: 500; border: 1px solid var(--border-subtle, #e5e7eb); border-radius: var(--radius-md, 8px); cursor: pointer; transition: color 200ms cubic-bezier(0.16,1,0.3,1), border-color 200ms cubic-bezier(0.16,1,0.3,1), background-color 200ms cubic-bezier(0.16,1,0.3,1); } .ds-btn-ghost:hover { color: var(--primary-color, #1677ff); border-color: color-mix(in srgb, var(--primary-color, #1677ff) 40%, transparent); background: var(--bg-surface-sunken, #f1f2f4); } .ds-btn-ghost:focus-visible { outline: 2px solid var(--primary-color, #1677ff); outline-offset: 2px; } .ds-btn-ghost:disabled { opacity: 0.4; cursor: not-allowed; }"
+    },
+    {
+      "name": "Text Field",
+      "kind": "input",
+      "refersTo": "input",
+      "description": "sunken 底 + 1px hairline，focus 时描边转强调色，不配彩色 halo。",
+      "html": "<input class=\"ds-input\" type=\"text\" placeholder=\"订阅地址\" />",
+      "css": ".ds-input { width: 100%; padding: 8px 12px; background: var(--bg-surface-sunken, #f1f2f4); color: var(--text-primary, #14161a); font-family: var(--font-sans, sans-serif); font-size: 12px; border: 1px solid var(--border-subtle, #e5e7eb); border-radius: var(--radius-lg, 12px); outline: none; transition: border-color 200ms cubic-bezier(0.16,1,0.3,1); } .ds-input::placeholder { color: var(--text-muted, #5c6474); } .ds-input:focus { border-color: var(--primary-color, #1677ff); } .ds-input:focus-visible { outline: 2px solid var(--primary-color, #1677ff); outline-offset: 2px; }"
+    },
+    {
+      "name": "Card",
+      "kind": "card",
+      "refersTo": "card",
+      "description": "平实的编辑物表面：raised 底 + 1px 描边 + 12px 圆角，无 blur、无 translucency、无 hover 上浮。",
+      "html": "<div class=\"ds-card\"><h3 class=\"ds-card-title\">订阅源</h3><p class=\"ds-card-body\">内容与层级靠留白建立。</p></div>",
+      "css": ".ds-card { padding: 16px; background: var(--bg-surface-raised, #ffffff); color: var(--text-primary, #14161a); border: 1px solid var(--border-subtle, #e5e7eb); border-radius: var(--radius-lg, 12px); } .ds-card-title { margin: 0 0 8px; font-family: var(--font-sans, sans-serif); font-size: 15px; font-weight: 600; text-wrap: balance; } .ds-card-body { margin: 0; font-size: 13px; line-height: 1.55; color: var(--text-secondary, #495163); text-wrap: pretty; }"
+    },
+    {
+      "name": "Article List Row",
+      "kind": "custom",
+      "refersTo": "nav-item-active",
+      "description": "文章列表行不是卡片：透明底，hover / 选中才落 sunken 底与 hairline 边；未读用实心小点，无 halo。",
+      "html": "<div class=\"ds-row\"><span class=\"ds-dot\"></span><span class=\"ds-row-title\">一篇中文文章的标题</span><span class=\"ds-row-meta\">2 小时前</span></div>",
+      "css": ".ds-row { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid transparent; border-radius: var(--radius-lg, 12px); cursor: pointer; transition: background-color 200ms cubic-bezier(0.16,1,0.3,1), border-color 200ms cubic-bezier(0.16,1,0.3,1); } .ds-row:hover { background: var(--bg-surface-sunken, #f1f2f4); } .ds-row.ds-active { background: var(--bg-surface-sunken, #f1f2f4); border-color: var(--border-subtle, #e5e7eb); } .ds-dot { flex: none; width: 6px; height: 6px; border-radius: 9999px; background: var(--primary-color, #1677ff); } .ds-row-title { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 14px; font-weight: 600; line-height: 1.4; color: var(--text-primary, #14161a); } .ds-row-meta { flex: none; font-size: 11px; color: var(--text-muted, #5c6474); font-variant-numeric: tabular-nums; }"
+    },
+    {
+      "name": "Navigation Item",
+      "kind": "nav",
+      "refersTo": "nav-item-active",
+      "description": "排版字标 + 线性图标；激活项用 sunken 底 + 强调色字，不用左侧彩色高光条。",
+      "html": "<a class=\"ds-nav-item ds-active\" href=\"#\">未读</a>",
+      "css": ".ds-nav-item { display: flex; align-items: center; gap: 10px; padding: 8px 12px; font-family: var(--font-sans, sans-serif); font-size: 14px; color: var(--text-secondary, #495163); text-decoration: none; border-radius: var(--radius-md, 8px); transition: color 200ms cubic-bezier(0.16,1,0.3,1), background-color 200ms cubic-bezier(0.16,1,0.3,1); } .ds-nav-item:hover { color: var(--text-primary, #14161a); background: var(--bg-surface-sunken, #f1f2f4); } .ds-nav-item.ds-active { color: var(--primary-color, #1677ff); background: var(--bg-surface-sunken, #f1f2f4); font-weight: 600; } .ds-nav-item:focus-visible { outline: 2px solid var(--primary-color, #1677ff); outline-offset: 2px; }"
+    },
+    {
+      "name": "Source Chip",
+      "kind": "chip",
+      "refersTo": "nav-item-active",
+      "description": "来源标记：强调色 10% 底 + 强调色字，唯一保留的胶囊（语义标记而非泛滥装饰）。",
+      "html": "<span class=\"ds-chip\">少数派</span>",
+      "css": ".ds-chip { display: inline-block; max-width: 160px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding: 2px 8px; font-size: 12px; font-weight: 500; color: var(--primary-color, #1677ff); background: color-mix(in srgb, var(--primary-color, #1677ff) 10%, transparent); border-radius: 9999px; }"
+    },
+    {
+      "name": "Reading Body Link",
+      "kind": "custom",
+      "refersTo": "card",
+      "description": "签名交互：正文链接不用默认蓝下划线，用字重 + inset 细下划线，hover 才转强调色。",
+      "html": "<p class=\"ds-prose\">阅读正文，其中包含 <a class=\"ds-prose-link\" href=\"#\">一处内联链接</a>，不会被蓝色下划线切碎。</p>",
+      "css": ".ds-prose { max-width: 68ch; font-family: var(--font-sans, sans-serif); font-size: 17px; line-height: 1.7; color: var(--text-primary, #14161a); text-wrap: pretty; } .ds-prose-link { color: inherit; font-weight: 500; text-decoration: none; text-underline-offset: 3px; box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--primary-color, #1677ff) 45%, transparent); transition: color 200ms cubic-bezier(0.16,1,0.3,1), box-shadow 200ms cubic-bezier(0.16,1,0.3,1); } .ds-prose-link:hover { color: var(--primary-color, #1677ff); box-shadow: inset 0 -2px 0 var(--primary-color, #1677ff); } .ds-prose-link:focus-visible { outline: 2px solid var(--primary-color, #1677ff); outline-offset: 2px; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Reading Instrument / 阅读仪器",
+    "overview": "AIRSS 不是仪表盘，也不是营销页，而是一件用来长时间阅读的仪器。界面像一本编排克制的刊物：文字是主角，chrome 退到背景，层级靠字号、字重、留白与节奏建立，而不是靠彩色卡片、渐变徽章、光晕和描边。这是一套 Operate + Read 混合模式的产品：设置、订阅、后台走 Operate 的可扫描性与原生预期，阅读与 AI 工作台走 Read 的排版骨架。品牌只活在精确细节里：冷中性墨色阶、模块化字阶、主题化的浏览器表面、一个被设计过的动效瞬间。",
+    "keyCharacteristics": [
+      "Typography-first：层级来自模块化字阶与清晰的 size/weight 台阶，不靠颜色或容器堆叠。",
+      "Quiet chrome：表面平实，深度只用来澄清状态（hover / focus / 浮层），不做装饰。",
+      "Editorial rhythm：proximity 分组、4 单位基准间距刻度、标题上方留白多于下方。",
+      "One authored moment：只有一个被设计过的动效瞬间 + 一致的指数 ease-out；exit 快于 enter，禁 bounce，不动画 width/height/top/left。",
+      "Themed browser surfaces：::selection、caret、滚动条、focus-visible 环、underline-offset、tabular-nums 全部语义取色。"
+    ],
+    "rules": [
+      { "name": "The One Voice Rule", "body": "强调色是界面里唯一会「说话」的颜色；它出现得越少，出现时越明确。", "section": "colors" },
+      { "name": "The Measure Rule", "body": "阅读正文永不超过 75ch（默认 68ch）；宽度由排版决定，不由容器装饰决定。", "section": "typography" },
+      { "name": "The Flat-By-Default Rule", "body": "表面静止时是平的，靠 1px 中性描边与极淡的色调分层区分；阴影只在响应状态时出现，且必须有 offset + blur。", "section": "elevation" }
+    ],
+    "dos": [
+      "Do 用字号、字重与留白建立层级；把强调色留给操作与状态（≤10% 面积）。",
+      "Do 主题化浏览器表面：::selection、滚动条、focus-visible 环、underline-offset、tabular-nums。",
+      "Do 为所有交互元素提供 hover / focus / active / disabled / loading / error / empty 状态。",
+      "Do 尊重 prefers-reduced-motion（媒体查询 + 用户开关双通道），循环动效仅保留 .ds-loading 呼吸。",
+      "Do 用容器查询适配可拖拽列宽，用视口断点适配整站布局。"
+    ],
+    "donts": [
+      "Don't 用渐变 logo 方块、radial 光晕、装饰性毛玻璃、pulsing 状态点、彩色 border-left / 左侧高光条、hover 上浮。",
+      "Don't 用默认浏览器蓝下划线把正文切碎；链接用字重/underline-offset/悬停态表达。",
+      "Don't 卡片套卡片、pill 泛滥、标题上方加 eyebrow/kicker、用 emoji 当图标。",
+      "Don't 混用多套圆角、硬编码色值、硬编码缓动、transition: all；一律走 token。",
+      "Don't rgba(var(--primary-color), …)（对 hex 无效）；用 color-mix(in srgb, …)。"
+    ]
+  }
+}

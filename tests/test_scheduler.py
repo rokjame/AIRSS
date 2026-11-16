@@ -1,0 +1,320 @@
+"""调度器测试：用假 refresh 替换真实抓取，只验证投递与去重逻辑。"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+import pytest
+
+from airss.feed import scheduler as scheduler_mod
+from airss.feed import store
+from airss.feed.refresh import RefreshOutcome
+from airss.feed.scheduler import Scheduler
+from airss.store.db import Database
+
+
+def make_feed(db: Database, url: str, *, next_refresh_at: str | None = None) -> int:
+    row = db.write_conn.execute(
+        """
+        INSERT INTO feeds (url, url_normalized, title, source_type, visibility, created_at,
+                           next_refresh_at)
+        VALUES (?, ?, ?, 'rss', 'public', '2026-01-01T00:00:00.000000Z', ?)
+        RETURNING id
+        """,
+        (url, url, url, next_refresh_at),
+    ).fetchone()
+    db.write_conn.commit()
+    return int(row["id"])
+
+
+@pytest.mark.asyncio
+async def test_run_once_dispatches_due_feeds(
+    db: Database, clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[int] = []
+
+    async def fake_refresh(database, feed_id, *, now, client=None, resolver=None, data_dir=None):  # noqa: ANN001, ANN202
+        calls.append(feed_id)
+        await store.set_next_refresh(database, feed_id, now.now())
+        return RefreshOutcome(feed_id=feed_id, ok=True, inserted=1)
+
+    monkeypatch.setattr(scheduler_mod.feed_refresh, "refresh_feed", fake_refresh)
+
+    due = make_feed(db, "https://a.example/feed")
+    future = make_feed(
+        db, "https://b.example/feed", next_refresh_at="2030-01-01T00:00:00.000000Z"
+    )
+
+    scheduler = Scheduler(db, clock)
+    dispatched = await scheduler.run_once()
+    assert dispatched == 1
+
+    # 等投递出去的协程跑完
+    for _ in range(50):
+        if calls:
+            break
+        import asyncio
+
+        await asyncio.sleep(0.01)
+
+    assert calls == [due]
+    assert future not in calls
+
+
+@pytest.mark.asyncio
+async def test_run_once_skips_feed_already_in_flight(
+    db: Database, clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同一个源被上一轮占着时，这一轮不该再投一次。"""
+    make_feed(db, "https://a.example/feed")
+    scheduler = Scheduler(db, clock)
+    feed_id = (await store.feeds_due_for_refresh(db, now=clock.now()))[0].id
+
+    monkeypatched = []
+
+    async def fake_refresh(database, fid, *, now, client=None, resolver=None, data_dir=None):  # noqa: ANN001, ANN202
+        monkeypatched.append(fid)
+        return RefreshOutcome(feed_id=fid, ok=True)
+
+    monkeypatch.setattr(scheduler_mod.feed_refresh, "refresh_feed", fake_refresh)
+
+    # 手工占住槽位，模拟上一轮还没跑完
+    assert await scheduler.queue.acquire(feed_id) is True
+    assert await scheduler.run_once() == 0
+    assert monkeypatched == []
+    await scheduler.queue.release(feed_id)
+
+
+@pytest.mark.asyncio
+async def test_slot_released_even_when_refresh_raises(
+    db: Database, clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_feed(db, "https://a.example/feed")
+
+    async def boom(database, feed_id, *, now, client=None, resolver=None, data_dir=None):  # noqa: ANN001, ANN202
+        raise RuntimeError("炸了")
+
+    monkeypatch.setattr(scheduler_mod.feed_refresh, "refresh_feed", boom)
+
+    scheduler = Scheduler(db, clock)
+    await scheduler.run_once()
+
+    import asyncio
+
+    for _ in range(50):
+        if not scheduler.queue.in_flight:
+            break
+        await asyncio.sleep(0.01)
+
+    assert scheduler.queue.in_flight == frozenset()
+    # 槽位真的还回来了，可以再抓一轮
+    assert await scheduler.queue.acquire(1) is True
+    await scheduler.queue.release(1)
+
+
+@pytest.mark.asyncio
+async def test_start_and_stop(db: Database, clock, monkeypatch: pytest.MonkeyPatch) -> None:
+    make_feed(db, "https://a.example/feed")
+
+    async def fake_refresh(database, feed_id, *, now, client=None, resolver=None, data_dir=None):  # noqa: ANN001, ANN202
+        return RefreshOutcome(feed_id=feed_id, ok=True)
+
+    monkeypatch.setattr(scheduler_mod.feed_refresh, "refresh_feed", fake_refresh)
+
+    scheduler = Scheduler(db, clock, tick_seconds=0.02)
+    scheduler.start()
+    assert scheduler.running
+    await scheduler.stop()
+    assert not scheduler.running
+
+
+@pytest.mark.asyncio
+async def test_loop_survives_tick_error(
+    db: Database, clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """一轮巡检抛异常不该让调度器退出。"""
+    calls = 0
+
+    async def flaky(database, now, *, limit=100):  # noqa: ANN001, ANN202
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("偶发")
+        return []
+
+    monkeypatch.setattr(scheduler_mod.store, "feeds_due_for_refresh", flaky)
+
+    scheduler = Scheduler(db, clock, tick_seconds=0.02)
+    scheduler.start()
+
+    import asyncio
+
+    for _ in range(100):
+        if calls >= 2:
+            break
+        await asyncio.sleep(0.01)
+
+    assert scheduler.running
+    assert calls >= 2
+    await scheduler.stop()
+
+
+def test_next_refresh_is_persisted(db: Database) -> None:
+    """到期时间必须落库，否则重启后所有源都从头开始等。"""
+    feed_id = make_feed(db, "https://a.example/feed")
+    row = db.write_conn.execute(
+        "SELECT next_refresh_at FROM feeds WHERE id = ?", (feed_id,)
+    ).fetchone()
+    assert row["next_refresh_at"] is None  # 新源立即可抓
+
+
+@pytest.mark.asyncio
+async def test_stop_waits_for_in_flight_fetch(
+    db: Database, clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """退出时必须等在途抓取写完，否则数据库会在写入途中被关掉。"""
+    import asyncio
+
+    make_feed(db, "https://a.example/feed")
+    finished = asyncio.Event()
+
+    async def slow_refresh(database, feed_id, *, now, client=None, resolver=None, data_dir=None):  # noqa: ANN001, ANN202
+        await asyncio.sleep(0.05)
+        finished.set()
+        return RefreshOutcome(feed_id=feed_id, ok=True, inserted=1)
+
+    monkeypatch.setattr(scheduler_mod.feed_refresh, "refresh_feed", slow_refresh)
+
+    scheduler = Scheduler(db, clock)
+    await scheduler.run_once()
+    assert scheduler.in_flight == 1
+
+    await scheduler.stop()
+
+    assert finished.is_set()
+    assert scheduler.in_flight == 0
+
+
+@pytest.mark.asyncio
+async def test_stop_cancels_fetch_exceeding_grace(
+    db: Database, clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """卡死的抓取不该拖住整个退出流程。"""
+    make_feed(db, "https://a.example/feed")
+    monkeypatch.setattr(scheduler_mod, "SHUTDOWN_GRACE_SECONDS", 0.05)
+
+    async def stuck(database, feed_id, *, now, client=None, resolver=None, data_dir=None):  # noqa: ANN001, ANN202
+        import asyncio
+
+        await asyncio.sleep(60)
+        return RefreshOutcome(feed_id=feed_id, ok=True)
+
+    monkeypatch.setattr(scheduler_mod.feed_refresh, "refresh_feed", stuck)
+
+    scheduler = Scheduler(db, clock)
+    await scheduler.run_once()
+    task = next(iter(scheduler._fetch_tasks))
+
+    await scheduler.stop()
+
+    assert task.cancelled()
+    assert scheduler.in_flight == 0
+
+
+def test_utc_clock_used(db: Database, clock) -> None:
+    assert clock.now().tzinfo == timezone.utc
+    assert isinstance(clock.now(), datetime)
+
+
+class RecordingPipeline:
+    """只记调用次数；`run_once` 的返回形状与真管线一致即可。"""
+
+    def __init__(self, *, delay: float = 0.0, fail: bool = False) -> None:
+        self.calls = 0
+        self.delay = delay
+        self.fail = fail
+        self.finished = False
+
+    async def run_once(self):  # noqa: ANN202
+        import asyncio
+
+        from airss.search.pipeline import PipelineResult
+
+        self.calls += 1
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        self.finished = True
+        if self.fail:
+            raise RuntimeError("管线炸了")
+        return PipelineResult(embedded=1)
+
+
+@pytest.mark.asyncio
+async def test_run_once_kicks_pipeline(db: Database, clock) -> None:
+    """巡检结束要顺手把补建工作丢出去，不然入库后永远不建索引。"""
+    import asyncio
+
+    pipeline = RecordingPipeline()
+    scheduler = Scheduler(db, clock, pipeline=pipeline)
+
+    await scheduler.run_once()
+    for _ in range(50):
+        if pipeline.calls:
+            break
+        await asyncio.sleep(0.01)
+
+    assert pipeline.calls == 1
+    await scheduler.stop()
+
+
+@pytest.mark.asyncio
+async def test_pipeline_failure_does_not_stop_scheduler(db: Database, clock) -> None:
+    """管线抛异常只记日志，抓取调度必须继续跑。"""
+    import asyncio
+
+    pipeline = RecordingPipeline(fail=True)
+    scheduler = Scheduler(db, clock, pipeline=pipeline)
+
+    await scheduler.run_once()
+    for _ in range(50):
+        if pipeline.finished:
+            break
+        await asyncio.sleep(0.01)
+    assert pipeline.finished
+
+    # 再跑一轮，管线仍然会被再次触发（不会因为上次失败就永久停摆）
+    await scheduler.run_once()
+    for _ in range(50):
+        if pipeline.calls >= 2:
+            break
+        await asyncio.sleep(0.01)
+    assert pipeline.calls >= 2
+    await scheduler.stop()
+
+
+@pytest.mark.asyncio
+async def test_stop_waits_for_running_pipeline(db: Database, clock) -> None:
+    """退出时要在关库之前等管线写完——它正在写向量。"""
+    pipeline = RecordingPipeline(delay=0.05)
+    scheduler = Scheduler(db, clock, pipeline=pipeline)
+
+    await scheduler.run_once()
+    await scheduler.stop()
+
+    assert pipeline.finished
+
+
+@pytest.mark.asyncio
+async def test_pipeline_is_not_started_twice_concurrently(db: Database, clock) -> None:
+    """上一轮还没跑完时不能再来一轮：会重复写向量、重复花钱。"""
+    import asyncio
+
+    pipeline = RecordingPipeline(delay=0.1)
+    scheduler = Scheduler(db, clock, pipeline=pipeline)
+
+    await scheduler.run_once()
+    await scheduler.run_once()  # 上一轮的管线还在跑
+    await asyncio.sleep(0.15)
+
+    assert pipeline.calls == 1
+    await scheduler.stop()

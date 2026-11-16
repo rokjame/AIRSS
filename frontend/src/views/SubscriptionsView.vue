@@ -1,0 +1,843 @@
+<script setup lang="ts">
+/**
+ * 现代订阅管理中心：
+ * 包含添加订阅、分类调整、权重排序、即时抓取刷新、公共发现目录与源可用性监控。
+ */
+import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
+import {
+  PlusOutlined,
+  CompassOutlined,
+  AppstoreOutlined,
+  ReloadOutlined,
+  EditOutlined,
+  DeleteOutlined,
+  ArrowUpOutlined,
+  ArrowDownOutlined,
+  SearchOutlined,
+  ExclamationCircleOutlined,
+  CheckCircleOutlined,
+  ReadOutlined,
+  FolderOutlined,
+} from '@ant-design/icons-vue'
+import {
+  Tag as ATag,
+  Popconfirm as APopconfirm,
+  Tooltip as ATooltip,
+  message,
+} from 'ant-design-vue'
+
+import PageHeader from '@/components/PageHeader.vue'
+import SubCategoryTreeItem from '@/components/SubCategoryTreeItem.vue'
+import FeedFavicon from '@/components/FeedFavicon.vue'
+import { api, ApiError, type CatalogItem, type DiscoveredFeed, type Feed, type Subscription } from '@/api'
+import { useFeedStore } from '@/stores/feed'
+import { useSessionStore } from '@/stores/session'
+import { buildSubscriptionTree, validateCategoryDepth } from '@/utils/category'
+
+const feeds = useFeedStore()
+const session = useSessionStore()
+const router = useRouter()
+
+async function openReading(sub: Subscription): Promise<void> {
+  await feeds.setView({ scope: 'feed', feedId: sub.feed_id, category: '' })
+  await router.push({ name: 'unread' })
+}
+
+async function openCategoryReading(categoryName: string): Promise<void> {
+  if (categoryName && categoryName !== '__all__' && categoryName !== '__uncategorized__') {
+    await feeds.setView({ scope: 'category', category: categoryName, feedId: null })
+  } else {
+    await feeds.setView({ scope: 'all', feedId: null, category: '' })
+  }
+  await router.push({ name: 'unread' })
+}
+
+const selectedCategoryKey = ref<string>('__all__')
+const categoryTreeExpanded = ref<Set<string>>(new Set())
+
+function toggleCategoryExpand(path: string): void {
+  const next = new Set(categoryTreeExpanded.value)
+  if (next.has(path)) next.delete(path)
+  else next.add(path)
+  categoryTreeExpanded.value = next
+}
+
+/** 规范化构建 1~5 级订阅源多级树与统计 */
+const subTree = computed(() => {
+  return buildSubscriptionTree(feeds.subscriptions || [], feeds.unreadByFeed || {})
+})
+
+function matchesCategoryPrefix(subCat: string, targetCat: string): boolean {
+  if (!subCat) return false
+  if (subCat === targetCat) return true
+  return subCat.startsWith(targetCat + '/') || subCat.startsWith(targetCat + '-')
+}
+
+const totalUnreadCount = computed(() =>
+  (feeds.subscriptions || []).reduce((acc, cur) => acc + (cur.unread_count || 0), 0),
+)
+
+const activeSubs = computed<Subscription[]>(() => {
+  const all = feeds.subscriptions || []
+  if (selectedCategoryKey.value === '__all__') return all
+  if (selectedCategoryKey.value === '__uncategorized__') {
+    return all.filter((s) => !Boolean((s.category || '').trim()))
+  }
+  return all.filter((s) =>
+    matchesCategoryPrefix((s.category || '').trim(), selectedCategoryKey.value),
+  )
+})
+
+const activeDisplayName = computed<string>(() => {
+  if (selectedCategoryKey.value === '__all__') return '全部订阅源'
+  if (selectedCategoryKey.value === '__uncategorized__') return '未分类 / 默认分组'
+  return selectedCategoryKey.value
+})
+
+const activeUnreadCount = computed<number>(() => {
+  return activeSubs.value.reduce(
+    (sum, s) => sum + (feeds.unreadByFeed[s.feed_id] ?? s.unread_count ?? 0),
+    0,
+  )
+})
+
+function selectCategory(catKey: string): void {
+  selectedCategoryKey.value = catKey
+  if (catKey !== '__all__' && catKey !== '__uncategorized__') {
+    category.value = catKey
+  } else {
+    category.value = ''
+  }
+}
+
+const url = ref('')
+const category = ref('')
+const adding = ref(false)
+const addError = ref('')
+// 添加失败时的兜底：贴的可能是首页而不是源地址，去找找它背后有没有源
+const discovering = ref(false)
+const candidates = ref<DiscoveredFeed[]>([])
+
+const tab = ref<'mine' | 'catalog'>('mine')
+const catalog = ref<CatalogItem[]>([])
+const catalogQuery = ref('')
+const catalogError = ref('')
+const catalogLoading = ref(false)
+
+const editing = ref<number | null>(null)
+const editCategory = ref('')
+const editTitle = ref('')
+const editViewMode = ref('')
+
+/** 行内标签：只有源自己的覆盖值才显示，跟随全局时留空不占位。 */
+function viewModeLabel(value: string): string {
+  if (value === 'rendered') return '纯正文'
+  if (value === 'webpage') return '原网页'
+  return ''
+}
+
+onMounted(async () => {
+  await feeds.refreshAll()
+  categoryTreeExpanded.value = new Set(subTree.value.tree.map((node) => node.fullPath))
+})
+
+async function add(): Promise<void> {
+  if (!url.value.trim() || adding.value) return
+  if (category.value.trim()) {
+    const depthCheck = validateCategoryDepth(category.value.trim())
+    if (!depthCheck.valid) {
+      addError.value = depthCheck.error || '分类层级最多限制 5 级'
+      message.error(addError.value)
+      return
+    }
+  }
+  adding.value = true
+  addError.value = ''
+  candidates.value = []
+  try {
+    await feeds.subscribe(url.value.trim(), category.value.trim())
+    url.value = ''
+    category.value = ''
+    message.success('订阅已成功添加')
+  } catch (exc) {
+    addError.value = exc instanceof ApiError ? exc.message : '添加失败'
+    message.error(addError.value)
+    // 最常见的原因是把首页当成了源地址，顺手找一次，别让用户自己翻源码
+    void runDiscovery(url.value.trim())
+  } finally {
+    adding.value = false
+  }
+}
+
+async function runDiscovery(target: string): Promise<void> {
+  if (!target || discovering.value) return
+  discovering.value = true
+  try {
+    const result = await api.discoverFeeds(target)
+    candidates.value = result.candidates
+    if (result.candidates.length > 0) {
+      message.info(`在这个地址下发现了 ${result.candidates.length} 个可用的源`)
+    }
+  } catch {
+    // 发现失败不影响主流程：原来的错误提示还在，用户可以直接改地址重试
+  } finally {
+    discovering.value = false
+  }
+}
+
+async function subscribeCandidate(item: DiscoveredFeed): Promise<void> {
+  try {
+    await feeds.subscribe(item.url, category.value.trim())
+    candidates.value = []
+    url.value = ''
+    addError.value = ''
+    message.success(`已订阅「${item.title}」`)
+  } catch (exc) {
+    message.error(exc instanceof ApiError ? exc.message : '订阅失败')
+  }
+}
+
+async function loadCatalog(): Promise<void> {
+  catalogLoading.value = true
+  catalogError.value = ''
+  try {
+    catalog.value = await api.catalog(catalogQuery.value.trim())
+  } catch (exc) {
+    catalogError.value = exc instanceof ApiError ? exc.message : '目录加载失败'
+  } finally {
+    catalogLoading.value = false
+  }
+}
+
+async function switchTab(next: 'mine' | 'catalog'): Promise<void> {
+  tab.value = next
+  if (next === 'catalog' && catalog.value.length === 0) await loadCatalog()
+}
+
+async function subscribeCatalog(item: CatalogItem): Promise<void> {
+  try {
+    await api.subscribe({ feed_id: item.feed.id })
+    await feeds.refreshAll()
+    await loadCatalog()
+    message.success('已成功订阅该源')
+  } catch (exc) {
+    catalogError.value = exc instanceof ApiError ? exc.message : '订阅失败'
+    message.error(catalogError.value)
+  }
+}
+
+function startEdit(sub: Subscription): void {
+  editing.value = sub.feed_id
+  editCategory.value = sub.category
+  editTitle.value = sub.custom_title ?? ''
+  editViewMode.value = sub.view_mode || ''
+}
+
+async function saveEdit(sub: Subscription): Promise<void> {
+  try {
+    const nextCat = editCategory.value.trim()
+    if (nextCat) {
+      const depthCheck = validateCategoryDepth(nextCat)
+      if (!depthCheck.valid) {
+        message.error(depthCheck.error || '分类层级最多限制 5 级')
+        return
+      }
+    }
+    const customTitle = editTitle.value.trim()
+    await api.updateSubscription(sub.feed_id, {
+      category: nextCat,
+      ...(customTitle ? { custom_title: customTitle } : {}),
+      view_mode: editViewMode.value,
+    })
+    sub.category = nextCat
+    sub.custom_title = customTitle || null
+    sub.view_mode = editViewMode.value
+    editing.value = null
+    await feeds.refreshAll()
+    message.success('已保存修改')
+  } catch (err) {
+    message.error(err instanceof ApiError ? err.message : '保存失败')
+  }
+}
+
+async function remove(sub: Subscription): Promise<void> {
+  try {
+    await feeds.unsubscribe(sub.feed_id)
+    message.success('已取消订阅')
+  } catch (err) {
+    message.error(err instanceof ApiError ? err.message : '取消订阅失败')
+  }
+}
+
+async function refresh(sub: Subscription): Promise<void> {
+  try {
+    await api.refreshFeed(sub.feed_id)
+    message.success('已触发重新抓取')
+    await feeds.refreshAll()
+  } catch (err) {
+    message.error(err instanceof ApiError ? err.message : '抓取请求失败')
+  }
+}
+
+async function toggleListed(feed: Feed): Promise<void> {
+  try {
+    await api.setFeedVisibility(feed.id, { listed: !feed.listed })
+    feed.listed = !feed.listed
+    message.success(feed.listed ? '已上架至公共目录' : '已从公共目录撤下')
+  } catch (err) {
+    message.error(err instanceof ApiError ? err.message : '修改上架状态失败')
+  }
+}
+
+function canMove(sub: Subscription, delta: number): boolean {
+  const index = feeds.subscriptions.findIndex((item) => item.feed_id === sub.feed_id)
+  if (index === -1) return false
+  const target = index + delta
+  return target >= 0 && target < feeds.subscriptions.length
+}
+
+async function move(sub: Subscription, delta: number): Promise<void> {
+  const index = feeds.subscriptions.findIndex((item) => item.feed_id === sub.feed_id)
+  if (index === -1) return
+  const target = index + delta
+  if (target < 0 || target >= feeds.subscriptions.length) return
+
+  const list = [...feeds.subscriptions]
+  const removed = list.splice(index, 1)[0]
+  if (!removed) return
+  list.splice(target, 0, removed)
+  feeds.subscriptions = list
+
+  try {
+    await api.updateSubscription(sub.feed_id, { position: target })
+  } catch {
+    await feeds.refreshAll()
+  }
+}
+
+function failureLabel(feed: Feed): string {
+  if (feed.failure_count <= 0) return ''
+  return `连续抓取失败 ${feed.failure_count} 次：${feed.last_error || '无响应'}`
+}
+</script>
+
+<template>
+  <div class="flex h-full flex-col bg-[var(--bg-surface)] text-[var(--text-primary)]">
+    <!-- 全站统一标准化标题栏 -->
+    <PageHeader
+      title="订阅源管理"
+      subtitle="管理个人频道分类与公共推荐订阅"
+      :icon="AppstoreOutlined"
+      :badge="tab === 'mine' ? (feeds.subscriptions?.length || 0) : ''"
+    >
+      <template #actions>
+        <!-- 分段切换器 -->
+        <div class="flex items-center gap-1 p-0.5 rounded-xl bg-[var(--bg-surface-sunken)] border border-[var(--border-subtle)]">
+          <button
+            class="px-3.5 py-1.5 rounded-lg text-xs font-semibold spring-transition cursor-pointer"
+            :class="tab === 'mine' ? 'bg-[var(--bg-surface-raised)] text-[var(--primary-color)] shadow-xs font-bold' : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] font-medium'"
+            @click="switchTab('mine')"
+          >
+            我的订阅 ({{ feeds.subscriptions?.length || 0 }})
+          </button>
+          <button
+            class="px-3.5 py-1.5 rounded-lg text-xs font-semibold spring-transition cursor-pointer"
+            :class="tab === 'catalog' ? 'bg-[var(--bg-surface-raised)] text-[var(--primary-color)] shadow-xs font-bold' : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] font-medium'"
+            @click="switchTab('catalog')"
+          >
+            公共发现目录
+          </button>
+        </div>
+      </template>
+    </PageHeader>
+
+    <!-- 主工作台：边缘贴合统一水平双栏布局 -->
+    <div class="min-h-0 flex-1 flex flex-col md:flex-row overflow-hidden bg-[var(--bg-surface)]">
+      <!-- 左侧：统一标准规格导航侧栏 aside -->
+      <aside class="w-full md:w-64 lg:w-72 shrink-0 border-b md:border-b-0 md:border-r border-[var(--border-subtle)] bg-[var(--bg-surface-raised)]/70 backdrop-blur-md flex flex-col min-h-0 select-none">
+        <!-- 统一标准侧栏头 (h-12, px-4, border-b) -->
+        <div class="h-12 px-4 border-b border-[var(--border-subtle)] flex items-center justify-between shrink-0">
+          <div class="flex items-center gap-2 text-xs font-bold text-[var(--text-primary)]">
+            <FolderOutlined class="text-[var(--primary-color)] text-sm" />
+            <span>订阅源分类</span>
+          </div>
+          <span class="text-[11px] text-[var(--text-muted)] font-medium">{{ subTree.tree.length }} 个主分类</span>
+        </div>
+
+        <div class="flex-1 overflow-y-auto p-2.5 space-y-1">
+          <!-- 全部订阅源条目 -->
+          <button
+            type="button"
+            class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold spring-transition cursor-pointer text-left select-none border-l-3"
+            :class="
+              tab === 'mine' && selectedCategoryKey === '__all__'
+                ? 'bg-[color-mix(in_srgb,var(--primary-color)_12%,transparent)] text-[var(--primary-color)] font-bold shadow-2xs border-[var(--primary-color)]'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--text-primary)] border-transparent'
+            "
+            @click="switchTab('mine'); selectCategory('__all__')"
+          >
+            <div class="flex items-center gap-2.5 truncate min-w-0">
+              <AppstoreOutlined class="text-sm shrink-0" />
+              <span class="truncate">全部订阅源</span>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0 text-[11px]">
+              <span class="text-[var(--text-muted)]">{{ feeds.subscriptions?.length || 0 }} 个源</span>
+              <span
+                v-if="totalUnreadCount > 0"
+                class="font-mono font-semibold px-1.5 py-0.2 rounded-full bg-[var(--primary-color)]/10 text-[var(--primary-color)]"
+              >
+                {{ totalUnreadCount }} 未读
+              </span>
+            </div>
+          </button>
+
+          <!-- 公共发现目录条目 -->
+          <button
+            type="button"
+            class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold spring-transition cursor-pointer text-left select-none border-l-3"
+            :class="
+              tab === 'catalog'
+                ? 'bg-[color-mix(in_srgb,var(--primary-color)_12%,transparent)] text-[var(--primary-color)] font-bold shadow-2xs border-[var(--primary-color)]'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--text-primary)] border-transparent'
+            "
+            @click="switchTab('catalog')"
+          >
+            <div class="flex items-center gap-2.5 truncate min-w-0">
+              <CompassOutlined class="text-sm shrink-0" />
+              <span class="truncate">公共发现目录</span>
+            </div>
+            <span class="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[var(--primary-color)]/10 text-[var(--primary-color)]">
+              发现
+            </span>
+          </button>
+
+          <!-- 各分类项标题 -->
+          <div class="pt-3 pb-1 px-2 text-[10px] font-semibold text-[var(--text-muted)] uppercase tracking-wider">
+            多级分类目录 (最多 5 级)
+          </div>
+
+          <!-- 递归多级树节点 -->
+          <SubCategoryTreeItem
+            v-for="node in subTree.tree"
+            :key="node.fullPath"
+            :node="node"
+            :selected-key="tab === 'mine' ? selectedCategoryKey : ''"
+            :expanded-keys="categoryTreeExpanded"
+            @select="(k) => { switchTab('mine'); selectCategory(k); }"
+            @toggle="toggleCategoryExpand"
+          />
+
+          <!-- 未分类分组 -->
+          <button
+            v-if="subTree.uncategorized.length > 0"
+            type="button"
+            class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold spring-transition cursor-pointer text-left select-none border-l-3"
+            :class="
+              tab === 'mine' && selectedCategoryKey === '__uncategorized__'
+                ? 'bg-[color-mix(in_srgb,var(--primary-color)_12%,transparent)] text-[var(--primary-color)] font-bold shadow-2xs border-[var(--primary-color)]'
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--text-primary)] border-transparent'
+            "
+            @click="switchTab('mine'); selectCategory('__uncategorized__')"
+          >
+            <div class="flex items-center gap-2.5 truncate min-w-0">
+              <FolderOutlined class="text-sm shrink-0 opacity-70" />
+              <span class="truncate">未分类 / 默认分组</span>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0 text-[11px]">
+              <span class="text-[var(--text-muted)]">{{ subTree.uncategorized.length }} 个源</span>
+            </div>
+          </button>
+        </div>
+      </aside>
+
+      <!-- 右侧：全高独立垂直滚动内容区，限制居中 max-w-4xl 规范卡片 -->
+      <main class="flex-1 min-w-0 h-full overflow-y-auto px-4 sm:px-8 py-6 [scrollbar-gutter:stable] bg-[var(--bg-surface)]">
+        <div class="max-w-4xl mx-auto space-y-6">
+          <!-- 1. 我的订阅 TAB -->
+          <template v-if="tab === 'mine'">
+            <!-- 快速添加卡片 (自动预选当前选中的分类) -->
+            <section class="glass-card rounded-2xl p-6 space-y-4 bg-[var(--bg-surface-raised)] border border-[var(--border-subtle)] shadow-xs">
+              <div class="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
+                <div class="flex items-center gap-2.5">
+                  <div class="size-8 rounded-xl bg-[var(--primary-color)]/10 text-[var(--primary-color)] flex items-center justify-center text-sm shrink-0 border border-[var(--primary-color)]/20 shadow-2xs">
+                    <PlusOutlined />
+                  </div>
+                  <div>
+                    <h3 class="text-xs font-bold text-[var(--text-primary)]">添加新订阅源</h3>
+                    <p class="text-[11px] text-[var(--text-muted)] mt-0.5">
+                      输入 RSS / Atom / JSONFeed 协议地址并可自由指定多级分类路径
+                      <span v-if="selectedCategoryKey !== '__all__' && selectedCategoryKey !== '__uncategorized__'" class="text-[var(--primary-color)] font-medium">
+                        (当前将预填至「{{ activeDisplayName }}」)
+                      </span>
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <form class="flex flex-wrap md:flex-nowrap gap-2.5 pt-1" @submit.prevent="add">
+                <input
+                  v-model="url"
+                  type="text"
+                  placeholder="https://example.com/feed.xml"
+                  class="min-w-0 flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-sunken)] px-3.5 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--primary-color)] focus:bg-[var(--bg-surface-raised)] focus:ring-2 focus:ring-[var(--primary-color)]/20 spring-transition"
+                  data-testid="add-url"
+                />
+                <input
+                  v-model="category"
+                  type="text"
+                  placeholder="分类分组 (可选)"
+                  class="w-full md:w-44 shrink-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-sunken)] px-3.5 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--primary-color)] focus:bg-[var(--bg-surface-raised)] focus:ring-2 focus:ring-[var(--primary-color)]/20 spring-transition"
+                  data-testid="add-category"
+                />
+                <button
+                  type="submit"
+                  class="shrink-0 rounded-xl bg-[var(--primary-color)] px-4 py-2 text-xs font-bold text-white shadow-xs hover:opacity-95 active:scale-95 disabled:opacity-40 spring-transition flex items-center gap-1.5 cursor-pointer"
+                  :disabled="adding || !url.trim()"
+                  data-testid="add-submit"
+                >
+                  <ReloadOutlined v-if="adding" class="animate-spin" />
+                  <PlusOutlined v-else />
+                  <span>{{ adding ? '校验中…' : '即刻添加' }}</span>
+                </button>
+              </form>
+              <p v-if="addError" class="text-xs text-rose-500 pt-0.5">{{ addError }}</p>
+
+              <!-- 添加失败后的兜底：贴的可能是首页，把背后找到的源列出来让用户挑 -->
+              <div v-if="discovering || candidates.length > 0" class="pt-2 space-y-2">
+                <div v-if="discovering" class="flex items-center gap-2 text-[11px] text-[var(--text-muted)]">
+                  <ReloadOutlined class="animate-spin" />
+                  <span>正在这个地址下寻找订阅源…</span>
+                </div>
+                <template v-else>
+                  <p class="text-[11px] font-medium text-[var(--text-secondary)]">
+                    发现 {{ candidates.length }} 个可用的源，点击直接订阅：
+                  </p>
+                  <ul class="space-y-1.5">
+                    <li
+                      v-for="item in candidates"
+                      :key="item.url"
+                      class="flex items-center gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-sunken)] px-3 py-2 spring-transition hover:border-[var(--primary-color)]/40"
+                      :data-testid="`discovered-${item.via}`"
+                    >
+                      <div class="min-w-0 flex-1">
+                        <p class="truncate text-xs font-medium text-[var(--text-primary)]">
+                          {{ item.title }}
+                        </p>
+                        <p class="truncate text-[11px] text-[var(--text-muted)]">{{ item.url }}</p>
+                      </div>
+                      <span class="shrink-0 rounded-md bg-[var(--bg-surface-raised)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                        {{ item.entry_count }} 条
+                      </span>
+                      <button
+                        type="button"
+                        class="shrink-0 rounded-lg bg-[var(--primary-color)] px-2.5 py-1 text-[11px] font-bold text-white hover:opacity-95 active:scale-95 spring-transition cursor-pointer"
+                        @click="subscribeCandidate(item)"
+                      >
+                        订阅
+                      </button>
+                    </li>
+                  </ul>
+                </template>
+              </div>
+            </section>
+
+            <!-- 当前分类订阅源卡片列表容器 -->
+            <section class="glass-card rounded-2xl p-6 space-y-5 bg-[var(--bg-surface-raised)] border border-[var(--border-subtle)] shadow-xs">
+              <!-- 当前分类标题栏与快捷操作 -->
+              <div class="flex items-center justify-between pb-4 border-b border-[var(--border-subtle)]">
+                <div class="min-w-0">
+                  <div class="flex items-center gap-2">
+                    <h2 class="text-sm font-bold text-[var(--text-primary)] truncate">
+                      {{ activeDisplayName }}
+                    </h2>
+                    <span class="text-xs text-[var(--text-muted)] bg-[var(--bg-surface-sunken)] px-2 py-0.5 rounded-full border border-[var(--border-subtle)]">
+                      {{ activeSubs.length }} 个源
+                    </span>
+                    <span
+                      v-if="activeUnreadCount > 0"
+                      class="text-xs font-mono font-semibold text-[var(--primary-color)] bg-[var(--primary-color)]/10 px-2 py-0.5 rounded-full"
+                    >
+                      {{ activeUnreadCount }} 未读
+                    </span>
+                  </div>
+                  <p class="text-xs text-[var(--text-muted)] mt-1">
+                    {{ selectedCategoryKey === '__all__' ? '展示全部已订阅的 RSS / Atom 频道源' : `当前分类「${activeDisplayName}」下的订阅频道与参数` }}
+                  </p>
+                </div>
+
+                <div class="flex items-center gap-2 shrink-0">
+                  <a-tooltip :title="selectedCategoryKey === '__all__' ? '浏览全部文章' : `在阅读器中浏览「${activeDisplayName}」文章`">
+                    <button
+                      type="button"
+                      class="flex items-center gap-1.5 text-xs text-white bg-[var(--primary-color)] hover:opacity-90 px-3.5 py-1.5 rounded-xl shadow-xs transition-opacity cursor-pointer font-medium"
+                      @click="openCategoryReading(selectedCategoryKey === '__all__' ? '' : selectedCategoryKey)"
+                    >
+                      <ReadOutlined />
+                      <span>浏览分类文章</span>
+                    </button>
+                  </a-tooltip>
+                </div>
+              </div>
+
+              <!-- 具体订阅源列表 -->
+              <div v-if="activeSubs.length === 0" class="rounded-xl p-10 text-center text-xs text-[var(--text-muted)] space-y-2 border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface-sunken)]/40">
+                <CompassOutlined class="text-3xl text-[var(--text-muted)]" />
+                <p>该分类下暂无订阅源。</p>
+                <p class="text-[11px]">可通过上方快速添加，或将其他分类下的订阅源编辑移动至此。</p>
+              </div>
+
+              <div v-else class="space-y-3">
+                <div
+                  v-for="sub in activeSubs"
+                  :key="sub.feed_id"
+                  class="rounded-xl p-4 bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-2xs hover:border-[var(--primary-color)]/40 hover:shadow-xs spring-transition duration-200"
+                >
+                  <div class="flex flex-col gap-3 sm:flex-row sm:items-center">
+                    <div class="min-w-0 sm:flex-1">
+                      <div class="flex items-center gap-2">
+                        <FeedFavicon :image-url="sub.feed.image_url" :title="sub.custom_title || sub.feed.title" :size="16" />
+                        <a-tooltip title="点击直接浏览该源文章">
+                          <h3
+                            class="truncate text-xs font-semibold text-[var(--text-primary)] hover:text-[var(--primary-color)] transition-colors cursor-pointer"
+                            @click="openReading(sub)"
+                          >
+                            {{ sub.custom_title || sub.feed.title }}
+                          </h3>
+                        </a-tooltip>
+                        <a-tag v-if="sub.category" class="rounded-full text-[10px] px-2 py-0 border-0 bg-[var(--primary-color)]/10 text-[var(--primary-color)] font-medium">
+                          {{ sub.category }}
+                        </a-tag>
+                        <a-tag
+                          v-if="viewModeLabel(sub.view_mode)"
+                          class="rounded-full text-[10px] px-2 py-0 border-0 bg-[var(--bg-surface-sunken)] text-[var(--text-muted)] font-medium"
+                          data-testid="subscription-view-mode"
+                        >
+                          {{ viewModeLabel(sub.view_mode) }}
+                        </a-tag>
+                      </div>
+                      <p class="truncate text-[11px] font-mono text-[var(--text-muted)] mt-1">
+                        {{ sub.feed.url }}
+                      </p>
+                    </div>
+
+                    <div class="flex items-center gap-2.5 shrink-0">
+                      <span class="text-xs font-mono font-semibold text-[var(--primary-color)] bg-[var(--primary-color)]/10 px-2.5 py-0.5 rounded-full border border-[var(--primary-color)]/20">
+                        {{ sub.unread_count }} 未读
+                      </span>
+
+                      <!-- 排序与管理操作 -->
+                      <div class="flex items-center gap-1 border-l border-[var(--border-subtle)] pl-2">
+                        <a-tooltip title="上移排序">
+                          <button
+                            class="grid size-7 place-items-center rounded-lg text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-sunken)] disabled:opacity-20 transition-colors cursor-pointer"
+                            :disabled="!canMove(sub, -1)"
+                            aria-label="上移排序"
+                            @click="move(sub, -1)"
+                          >
+                            <ArrowUpOutlined />
+                          </button>
+                        </a-tooltip>
+                        <a-tooltip title="下移排序">
+                          <button
+                            class="grid size-7 place-items-center rounded-lg text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-sunken)] disabled:opacity-20 transition-colors cursor-pointer"
+                            :disabled="!canMove(sub, 1)"
+                            aria-label="下移排序"
+                            @click="move(sub, 1)"
+                          >
+                            <ArrowDownOutlined />
+                          </button>
+                        </a-tooltip>
+                        <a-tooltip title="浏览该源文章">
+                          <button
+                            class="grid size-7 place-items-center rounded-lg text-xs text-[var(--text-muted)] hover:text-[var(--primary-color)] hover:bg-[var(--bg-surface-sunken)] transition-colors cursor-pointer"
+                            aria-label="浏览该源文章"
+                            @click="openReading(sub)"
+                          >
+                            <ReadOutlined />
+                          </button>
+                        </a-tooltip>
+                        <a-tooltip title="立即重新抓取">
+                          <button
+                            class="grid size-7 place-items-center rounded-lg text-xs text-[var(--text-muted)] hover:text-[var(--primary-color)] hover:bg-[var(--bg-surface-sunken)] transition-colors cursor-pointer"
+                            aria-label="立即重新抓取"
+                            @click="refresh(sub)"
+                          >
+                            <ReloadOutlined />
+                          </button>
+                        </a-tooltip>
+                        <a-tooltip title="编辑分类或备注">
+                          <button
+                            class="grid size-7 place-items-center rounded-lg text-xs text-[var(--text-muted)] hover:text-[var(--primary-color)] hover:bg-[var(--bg-surface-sunken)] transition-colors cursor-pointer"
+                            aria-label="编辑分类或备注"
+                            @click="startEdit(sub)"
+                          >
+                            <EditOutlined />
+                          </button>
+                        </a-tooltip>
+                        <a-popconfirm
+                          title="确定要取消订阅该源吗？"
+                          ok-text="确认退订"
+                          cancel-text="取消"
+                          @confirm="remove(sub)"
+                        >
+                          <a-tooltip title="取消订阅">
+                            <button
+                              class="grid size-7 place-items-center rounded-lg text-xs text-[var(--text-muted)] hover:text-rose-500 hover:bg-rose-500/10 transition-colors cursor-pointer"
+                              aria-label="取消订阅"
+                            >
+                              <DeleteOutlined />
+                            </button>
+                          </a-tooltip>
+                        </a-popconfirm>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- 抓取异常警告条 -->
+                  <div v-if="failureLabel(sub.feed)" class="mt-2.5 flex items-center gap-1.5 rounded-xl bg-amber-500/10 border border-amber-500/20 px-3 py-1.5 text-[11px] text-amber-500">
+                    <ExclamationCircleOutlined />
+                    <span>{{ failureLabel(sub.feed) }}</span>
+                  </div>
+
+                  <!-- 内联行编辑表单 -->
+                  <form
+                    v-if="editing === sub.feed_id"
+                    class="mt-3 pt-3 border-t border-[var(--border-subtle)] flex gap-2 items-center"
+                    @submit.prevent="saveEdit(sub)"
+                  >
+                    <input
+                      v-model="editCategory"
+                      placeholder="修改分类"
+                      class="w-32 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-sunken)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--primary-color)] focus:bg-[var(--bg-surface-raised)] focus:ring-2 focus:ring-[var(--primary-color)]/20 spring-transition"
+                    />
+                    <input
+                      v-model="editTitle"
+                      placeholder="自定义备注标题"
+                      class="min-w-0 flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-sunken)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--primary-color)] focus:bg-[var(--bg-surface-raised)] focus:ring-2 focus:ring-[var(--primary-color)]/20 spring-transition"
+                    />
+                    <select
+                      v-model="editViewMode"
+                      class="w-24 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-sunken)] px-2 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--primary-color)] focus:bg-[var(--bg-surface-raised)] focus:ring-2 focus:ring-[var(--primary-color)]/20 spring-transition cursor-pointer"
+                      data-testid="edit-view-mode"
+                    >
+                      <option value="">跟随全局</option>
+                      <option value="rendered">纯正文</option>
+                      <option value="webpage">原网页</option>
+                    </select>
+                    <button
+                      type="submit"
+                      class="rounded-xl bg-[var(--primary-color)] px-3 py-1.5 text-xs text-white shadow-xs hover:opacity-90 cursor-pointer"
+                    >
+                      保存
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded-xl border border-[var(--border-subtle)] px-3 py-1.5 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                      @click="editing = null"
+                    >
+                      取消
+                    </button>
+                  </form>
+                </div>
+              </div>
+            </section>
+          </template>
+
+          <!-- 2. 公共发现目录 TAB -->
+          <template v-else>
+            <!-- 搜索发现控制卡片 -->
+            <section class="glass-card rounded-2xl p-6 space-y-4 bg-[var(--bg-surface-raised)] border border-[var(--border-subtle)] shadow-xs">
+              <div class="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
+                <div class="flex items-center gap-2.5">
+                  <div class="size-8 rounded-xl bg-[var(--primary-color)]/10 text-[var(--primary-color)] flex items-center justify-center text-sm shrink-0 border border-[var(--primary-color)]/20 shadow-2xs">
+                    <CompassOutlined />
+                  </div>
+                  <div>
+                    <h3 class="text-xs font-bold text-[var(--text-primary)]">探索公共订阅源</h3>
+                    <p class="text-[11px] text-[var(--text-muted)] mt-0.5">
+                      按标题、地址或关键词检索精选收录的公开频道
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div class="flex gap-2">
+                <input
+                  v-model="catalogQuery"
+                  placeholder="按标题、地址或关键词探索订阅源…"
+                  class="min-w-0 flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-sunken)] px-3.5 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--primary-color)] focus:bg-[var(--bg-surface-raised)] focus:ring-2 focus:ring-[var(--primary-color)]/20 spring-transition"
+                  data-testid="catalog-query"
+                  @keydown.enter.prevent="loadCatalog"
+                />
+                <button
+                  class="shrink-0 rounded-xl bg-[var(--primary-color)] px-4 py-2 text-xs font-semibold text-white shadow-xs hover:opacity-95 active:scale-95 spring-transition flex items-center gap-1.5 cursor-pointer"
+                  @click="loadCatalog"
+                >
+                  <SearchOutlined />
+                  <span>搜索发现</span>
+                </button>
+              </div>
+
+              <p v-if="catalogError" class="text-xs text-rose-500">{{ catalogError }}</p>
+            </section>
+
+            <!-- 目录列表卡片 -->
+            <section class="glass-card rounded-2xl p-6 space-y-4 bg-[var(--bg-surface-raised)] border border-[var(--border-subtle)] shadow-xs">
+              <div v-if="catalogLoading" class="py-12 text-center text-xs text-[var(--text-muted)] flex items-center justify-center gap-2">
+                <ReloadOutlined class="animate-spin text-[var(--primary-color)]" />
+                <span>正在检索公共订阅目录…</span>
+              </div>
+
+              <div v-else-if="catalog.length === 0" class="rounded-xl p-12 text-center text-xs text-[var(--text-muted)] space-y-2 border border-dashed border-[var(--border-subtle)] bg-[var(--bg-surface-sunken)]/40">
+                <CompassOutlined class="text-3xl text-[var(--text-muted)]" />
+                <p>公共目录暂未收录更多公开订阅源。</p>
+                <p class="text-[11px]">管理员添加的公开源将在此展示。</p>
+              </div>
+
+              <div v-else class="space-y-3">
+                <div
+                  v-for="item in catalog"
+                  :key="item.feed.id"
+                  class="rounded-xl p-4 bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-center justify-between gap-4 shadow-2xs hover:border-[var(--primary-color)]/40 hover:shadow-xs spring-transition"
+                >
+                  <div class="min-w-0 flex-1">
+                    <h3 class="truncate text-xs font-semibold text-[var(--text-primary)]">
+                      {{ item.feed.title }}
+                    </h3>
+                    <p class="truncate text-[11px] font-mono text-[var(--text-muted)] mt-0.5">
+                      {{ item.feed.url }}
+                    </p>
+                  </div>
+
+                  <div class="flex items-center gap-2 shrink-0">
+                    <button
+                      v-if="!item.subscribed"
+                      class="rounded-xl bg-[var(--primary-color)] px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs hover:opacity-95 active:scale-95 spring-transition flex items-center gap-1 cursor-pointer"
+                      @click="subscribeCatalog(item)"
+                    >
+                      <PlusOutlined />
+                      <span>一键订阅</span>
+                    </button>
+                    <span v-else class="inline-flex items-center gap-1 text-xs text-[var(--primary-color)] font-semibold px-2.5 py-1 rounded-lg bg-[var(--primary-color)]/10 border border-[var(--primary-color)]/20">
+                      <CheckCircleOutlined />
+                      <span>已在订阅中</span>
+                    </span>
+
+                    <button
+                      v-if="session.isAdmin"
+                      class="rounded-xl border border-[var(--border-subtle)] px-2.5 py-1 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface-raised)] spring-transition cursor-pointer"
+                      @click="toggleListed(item.feed)"
+                    >
+                      {{ item.feed.listed ? '下架' : '上架' }}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </template>
+        </div>
+      </main>
+    </div>
+  </div>
+</template>

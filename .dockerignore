@@ -1,0 +1,21 @@
+# 构建时不要让本机的 .npmrc 影响容器：Dockerfile 里不复制 .npmrc，
+# 但 npm 在 Windows 上装的 node_modules 绝不能带进镜像，靠 .dockerignore 隔离。
+
+frontend/node_modules
+frontend/dist
+frontend/.npmrc
+**/__pycache__
+**/*.pyc
+**/*.pyo
+.pytest_cache
+.mypy_cache
+.venv
+.tmpdata
+.git
+.gitignore
+.vscode
+.idea
+openspec
+tests
+*.md
+!README.md

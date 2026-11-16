@@ -1,0 +1,192 @@
+"""两个适配器必须收敛到同一组行为。"""
+
+from __future__ import annotations
+
+import httpx
+import pytest
+
+from airss.ai.anthropic import AnthropicProvider
+from airss.ai.openai_compatible import OpenAICompatibleProvider
+from airss.ai.types import Message, ProviderError
+from tests.fake_upstream import (
+    FakeUpstream,
+    anthropic_completion,
+    anthropic_stream,
+    error_response,
+    openai_completion,
+    openai_stream,
+)
+
+MESSAGES = [
+    Message(role="system", content="你是助手"),
+    Message(role="user", content="总结这段"),
+]
+
+
+def openai_provider(handler) -> tuple[OpenAICompatibleProvider, FakeUpstream]:
+    upstream = FakeUpstream(handler)
+    provider = OpenAICompatibleProvider(
+        base_url="https://api.example.com/v1",
+        api_key="sk-test",
+        model="gpt-4o-mini",
+        embedding_model="text-embedding-3-small",
+        client=upstream.client,
+    )
+    return provider, upstream
+
+
+def anthropic_provider(handler) -> tuple[AnthropicProvider, FakeUpstream]:
+    upstream = FakeUpstream(handler)
+    provider = AnthropicProvider(
+        base_url="https://api.anthropic.com",
+        api_key="sk-ant",
+        model="claude-3-5-sonnet",
+        client=upstream.client,
+    )
+    return provider, upstream
+
+
+@pytest.mark.asyncio
+async def test_openai_completion_is_normalized() -> None:
+    provider, upstream = openai_provider(lambda r: openai_completion("你好", in_tokens=11, out_tokens=3))
+    result = await provider.complete(MESSAGES)
+    assert result.text == "你好"
+    assert result.model == "gpt-4o-mini"
+    assert result.usage.input_tokens == 11
+    assert result.usage.output_tokens == 3
+    assert upstream.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_anthropic_completion_is_normalized() -> None:
+    provider, upstream = anthropic_provider(
+        lambda r: anthropic_completion("你好", in_tokens=7, out_tokens=2)
+    )
+    result = await provider.complete(MESSAGES)
+    assert result.text == "你好"
+    assert result.usage.input_tokens == 7
+    assert result.usage.output_tokens == 2
+    assert upstream.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_anthropic_puts_system_prompt_at_top_level() -> None:
+    """把 system 当 messages 里的一条会 400。这条断言守住协议差异。"""
+    provider, upstream = anthropic_provider(lambda r: anthropic_completion())
+    await provider.complete(MESSAGES)
+
+    import json
+
+    body = json.loads(upstream.requests[0].content)
+    assert body["system"] == "你是助手"
+    assert all(message["role"] != "system" for message in body["messages"])
+    assert len(body["messages"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_openai_keeps_system_message_in_messages() -> None:
+    provider, upstream = openai_provider(lambda r: openai_completion())
+    await provider.complete(MESSAGES)
+
+    import json
+
+    body = json.loads(upstream.requests[0].content)
+    assert body["messages"][0] == {"role": "system", "content": "你是助手"}
+
+
+@pytest.mark.asyncio
+async def test_openai_stream_yields_pieces_then_usage() -> None:
+    provider, _ = openai_provider(lambda r: openai_stream(["你", "好", "世界"]))
+    pieces: list[str] = []
+    usage = None
+    async for chunk in provider.stream(MESSAGES):
+        if chunk.done:
+            usage = chunk.usage
+        else:
+            pieces.append(chunk.text)
+
+    assert "".join(pieces) == "你好世界"
+    assert usage is not None
+    assert usage.input_tokens == 50
+    assert usage.output_tokens == 10
+
+
+@pytest.mark.asyncio
+async def test_anthropic_stream_yields_pieces_then_usage() -> None:
+    provider, _ = anthropic_provider(lambda r: anthropic_stream(["你", "好"]))
+    pieces: list[str] = []
+    usage = None
+    async for chunk in provider.stream(MESSAGES):
+        if chunk.done:
+            usage = chunk.usage
+        else:
+            pieces.append(chunk.text)
+
+    assert "".join(pieces) == "你好"
+    assert usage is not None
+    # 输入来在 message_start，输出来在 message_delta，必须合并
+    assert usage.input_tokens == 40
+    assert usage.output_tokens == 12
+
+
+@pytest.mark.asyncio
+async def test_openai_embeddings_preserve_order() -> None:
+    """有的网关会打乱 data 数组顺序，必须按 index 重排。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        # 故意倒序返回
+        return httpx.Response(
+            200,
+            json={
+                "model": "text-embedding-3-small",
+                "data": [
+                    {"index": 1, "embedding": [0.3, 0.4]},
+                    {"index": 0, "embedding": [0.1, 0.2]},
+                ],
+            },
+        )
+
+    provider, _ = openai_provider(handler)
+    vectors = await provider.embed(["第一段", "第二段"])
+    assert vectors == [[0.1, 0.2], [0.3, 0.4]]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_has_no_embeddings() -> None:
+    provider, upstream = anthropic_provider(lambda r: anthropic_completion())
+    with pytest.raises(ProviderError, match="不提供向量接口"):
+        await provider.embed(["x"])
+    assert upstream.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_upstream_error_message_does_not_leak_key() -> None:
+    provider, _ = openai_provider(lambda r: error_response(401, "invalid api key"))
+    with pytest.raises(ProviderError) as exc_info:
+        await provider.complete(MESSAGES)
+    message = str(exc_info.value)
+    assert "sk-test" not in message
+    assert "401" in message or "密钥" in message or "认证" in message
+
+
+@pytest.mark.asyncio
+async def test_empty_api_key_sends_no_authorization_header() -> None:
+    """本地网关不需要密钥。发空 Bearer 会被某些网关判成 401。"""
+    upstream = FakeUpstream(lambda r: openai_completion())
+    provider = OpenAICompatibleProvider(
+        base_url="http://127.0.0.1:11434/v1",
+        api_key="",
+        model="qwen2",
+        client=upstream.client,
+    )
+    await provider.complete(MESSAGES)
+    assert "authorization" not in {k.lower() for k in upstream.requests[0].headers}
+
+
+@pytest.mark.asyncio
+async def test_timeout_becomes_readable_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    provider, _ = openai_provider(handler)
+    with pytest.raises(ProviderError, match="超时"):
+        await provider.complete(MESSAGES)

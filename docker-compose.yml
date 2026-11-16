@@ -1,0 +1,35 @@
+services:
+  airss:
+    build: .
+    image: airss:latest
+    container_name: airss
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      # 数据卷必须落在本地文件系统：WAL 依赖 -shm 的 mmap，
+      # NFS/SMB 上会报 disk I/O error 或静默损坏。
+      - airss-data:/data
+    environment:
+      AIRSS_INSTANCE_NAME: AIRSS
+      AIRSS_LOG_LEVEL: info
+      # 反向代理终止 TLS 时保持 true；若直接以 HTTP 暴露且用 IP 访问，
+      # 需要设为 false，否则带 Secure 的 Cookie 不会被浏览器保存。
+      AIRSS_COOKIE_SECURE: "true"
+      AIRSS_BEHIND_PROXY: "true"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import urllib.request, sys
+          sys.exit(0 if urllib.request.urlopen("http://127.0.0.1:8080/healthz", timeout=3).status == 200 else 1)
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    stop_grace_period: 30s
+
+volumes:
+  airss-data:

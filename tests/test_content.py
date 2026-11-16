@@ -1,0 +1,480 @@
+import httpx
+import pytest
+
+from airss.feed.content import extract, fetch_full_content, get_content
+from tests.test_ssrf import fake_resolver
+
+RESOLVER = fake_resolver({"example.com": ["93.184.216.34"]})
+
+PAGE = """<!doctype html>
+<html><head><title>文章</title><style>body{color:red}</style></head>
+<body>
+<nav><a href="/">首页</a></nav>
+<article>
+  <h1>标题</h1>
+  <p>""" + "正文内容。" * 60 + """</p>
+  <p>第二段。</p>
+  <img data-src="/images/a.png" src="/images/placeholder.gif">
+  <a href="/next">下一篇</a>
+</article>
+<footer>版权所有</footer>
+</body></html>"""
+
+NO_CONTENT_PAGE = "<html><body><nav>首页</nav></body></html>"
+
+
+def test_extract_finds_article_and_strips_noise():
+    result = extract(PAGE, base_url="https://example.com/post")
+    assert result is not None
+    assert "正文内容" in result.text
+    assert "版权所有" not in result.text
+    assert "首页" not in result.text
+
+
+def test_extract_absolutizes_image_and_link():
+    result = extract(PAGE, base_url="https://example.com/post")
+    assert result is not None
+    assert "https://example.com/images/a.png" in result.html
+    assert "https://example.com/next" in result.html
+
+
+def test_extract_prefers_lazy_src():
+    result = extract(PAGE, base_url="https://example.com/post")
+    assert result is not None
+    assert "placeholder.gif" not in result.html
+
+
+def test_extract_returns_none_for_empty_page():
+    assert extract(NO_CONTENT_PAGE) is None
+
+
+def test_extract_falls_back_to_paragraph_density():
+    html = "<html><body><div><p>" + "甲" * 150 + "</p><p>" + "乙" * 150 + "</p></div></body></html>"
+    result = extract(html)
+    assert result is not None
+    assert "甲" in result.text and "乙" in result.text
+
+
+async def make_article(db, clock, url="https://example.com/post") -> int:
+    from airss.feed.model import RawEntry
+    from airss.feed.store import create_feed, get_feed, save_entries
+    from airss.feed.urls import normalize_url
+
+    feed = await create_feed(
+        db,
+        url="https://example.com/feed",
+        url_normalized=normalize_url("https://example.com/feed"),
+        title="源",
+        link=None,
+        source_type="rss",
+        source_config={},
+        visibility="public",
+        owner_id=None,
+        now=clock.now(),
+    )
+    loaded = await get_feed(db, feed.id)
+    assert loaded is not None
+    result = await save_entries(
+        db, loaded, [RawEntry(title="文章", url=url, guid="g1")], now=clock.now()
+    )
+    return result.new_article_ids[0]
+
+
+async def test_fetch_full_content_saves_html_and_text(db, clock):
+    article_id = await make_article(db, clock)
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200, content=PAGE.encode(), headers={"content-type": "text/html"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await fetch_full_content(
+            db, article_id, now=clock, client=client, resolver=RESOLVER
+        )
+
+    assert seen == ["https://example.com/post"]
+    assert result is not None
+    assert result["source"] == "fetch"
+    assert "正文内容" in str(result["text"])
+
+
+async def test_fetch_full_content_is_cached(db, clock):
+    article_id = await make_article(db, clock)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, content=PAGE.encode(), headers={"content-type": "text/html"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await fetch_full_content(db, article_id, now=clock, client=client, resolver=RESOLVER)
+        await fetch_full_content(db, article_id, now=clock, client=client, resolver=RESOLVER)
+
+    assert calls == 1
+
+
+async def test_fetch_full_content_replaces_feed_summary(db, clock):
+    article_id = await make_article(db, clock)
+    # 先入库一个短摘要（source='excerpt' 表示"值得补抓"）
+    await db.execute(
+        "INSERT INTO article_contents (article_id, html, text, source, fetched_at) "
+        "VALUES (?, '<p>短摘要…查看全文</p>', '短摘要…查看全文', 'excerpt', '2026-01-01T00:00:00.000000Z')",
+        (article_id,),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=PAGE.encode(), headers={"content-type": "text/html"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await fetch_full_content(db, article_id, now=clock, client=client, resolver=RESOLVER)
+
+    assert result is not None
+    assert result["source"] == "fetch"
+    assert "正文内容" in str(result["text"])
+
+
+async def test_source_full_text_is_not_refetched(db, clock):
+    """源自己给了全文（source='feed'）就不该再去原网页抓一遍。"""
+    article_id = await make_article(db, clock)
+    await db.execute(
+        "INSERT INTO article_contents (article_id, html, text, source, fetched_at) "
+        "VALUES (?, ?, ?, 'feed', '2026-01-01T00:00:00.000000Z')",
+        (article_id, "<p>" + "源站全文" * 300 + "</p>", "源站全文" * 300),
+    )
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, content=PAGE.encode(), headers={"content-type": "text/html"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await fetch_full_content(db, article_id, now=clock, client=client, resolver=RESOLVER)
+
+    assert calls == 0
+    assert result is not None and result["source"] == "feed"
+
+
+async def test_fetch_full_content_force_refreshes(db, clock):
+    article_id = await make_article(db, clock)
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, content=PAGE.encode(), headers={"content-type": "text/html"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await fetch_full_content(db, article_id, now=clock, client=client, resolver=RESOLVER)
+        # 强制抓取应触发第二次网络请求
+        await fetch_full_content(db, article_id, force=True, now=clock, client=client, resolver=RESOLVER)
+
+    assert calls == 2
+
+
+async def test_fetch_failure_is_recorded_not_raised(db, clock):
+    article_id = await make_article(db, clock)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await fetch_full_content(db, article_id, now=clock, client=client, resolver=RESOLVER)
+
+    assert result is not None
+    assert result["html"] is None
+    assert result["error"] is not None
+
+
+async def test_unparseable_page_records_error(db, clock):
+    article_id = await make_article(db, clock)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=NO_CONTENT_PAGE.encode())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await fetch_full_content(db, article_id, now=clock, client=client, resolver=RESOLVER)
+
+    assert result is not None
+    assert "未能" in str(result["error"])
+
+
+async def test_missing_content_returns_none(db, clock):
+    assert await get_content(db, 999999) is None
+
+
+async def test_list_query_does_not_touch_article_contents(db, clock):
+    """spec 4.7 的核心约束：列表不能读正文表。"""
+    article_id = await make_article(db, clock)
+    await db.execute(
+        "INSERT INTO article_contents (article_id, html, text, source, fetched_at) "
+        "VALUES (?, '<p>x</p>', 'x', 'feed', '2026-01-01T00:00:00.000000Z')",
+        (article_id,),
+    )
+
+    plan = await db.fetch_all(
+        "EXPLAIN QUERY PLAN SELECT id, title, url, published_at FROM articles "
+        "WHERE feed_id = 1 ORDER BY published_at DESC, id DESC LIMIT 50"
+    )
+    detail = " ".join(str(row["detail"]) for row in plan)
+    assert "article_contents" not in detail
+
+
+@pytest.mark.parametrize("content_type", ["text/html; charset=utf-8", "text/html; charset=gbk"])
+async def test_charset_from_content_type(db, clock, content_type: str):
+    article_id = await make_article(db, clock)
+    body = PAGE.encode("utf-8") if "utf-8" in content_type else PAGE.encode("gbk")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers={"content-type": content_type})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await fetch_full_content(db, article_id, now=clock, client=client, resolver=RESOLVER)
+
+    assert result is not None and result["html"]
+
+
+def test_extract_prioritizes_specific_wangeditor_over_article_wrapper():
+    """验证优先匹配具体的正文富文本容器（如少数派 wangEditor-txt），防止通用 article 标签把作者卡片与分享组件包含进来。"""
+    page = """
+    <article>
+        <div class="author-card">主作者：测试编辑部 关注作者 商业深度解读</div>
+        <div class="wangEditor-txt">
+            <p>""" + "少数派精选文章深度正文。" * 20 + """</p>
+            <p>第二段核心论述。</p>
+        </div>
+        <div class="share-box">微信扫码分享 分享到微博 收藏本文</div>
+    </article>
+    """
+    result = extract(page, base_url="https://sspai.com/post/118999")
+    assert result is not None
+    assert "少数派精选文章深度正文" in result.text
+    assert "主作者" not in result.text
+    assert "商业深度解读" not in result.text
+    assert "微信扫码分享" not in result.text
+
+
+def test_extract_adds_referrerpolicy_and_loading_to_images():
+    """提取正文时自动为图片注入 referrerpolicy='no-referrer'，避免第三方 CDN 防盗链拦截。"""
+    page = """
+    <div class="article-content">
+        <p>""" + "正文内容。" * 20 + """</p>
+        <img data-original="https://cdnfile.sspai.com/2026/img.jpg" src="/placeholder.png">
+    </div>
+    """
+    result = extract(page, base_url="https://sspai.com/post/118999")
+    assert result is not None
+    assert "https://cdnfile.sspai.com/2026/img.jpg" in result.html
+    assert 'referrerpolicy="no-referrer"' in result.html
+    assert 'loading="lazy"' in result.html
+
+
+def test_extract_falls_back_to_readability_when_selectors_fail():
+    """主路径的选择器与段落密度都失效时，readability 兜底要能拿到正文。"""
+    # 单个 <p> 里塞满 <br> 分段：段落密度兜底（要求 >=2 个 <p>）识别不了
+    body = "第一段正文内容。第二段正文内容。第三段正文内容。" * 12
+    page = (
+        "<html><body><div class='weird-wrapper'><h1>标题</h1>"
+        f"<p>{body.replace('。', '。<br>')}</p></div></body></html>"
+    )
+    result = extract(page, base_url="https://example.com/post")
+    assert result is not None
+    assert "第一段正文内容" in result.text
+
+
+def test_readability_is_not_preferred_over_selector_path():
+    """主路径能抽出来时不能被 readability 抢走——它会把模板文字带进正文。"""
+    page = (
+        "<html><body><article><p>" + "正确正文。" * 80 + "</p></article>"
+        "<div>Follow us on Google Newsletter Subscribe now</div></body></html>"
+    )
+    result = extract(page)
+    assert result is not None
+    assert "Follow us" not in result.text
+
+
+def test_decode_prefers_meta_charset_when_header_is_silent():
+    """头部没写 charset、页面 <meta charset=gb2312> 声明时不能按 utf-8 硬解成乱码。"""
+    from airss.feed.content import _decode
+
+    zh = "中国经济增长放缓，专家认为这与全球需求疲软有关。" * 10
+    raw = f'<html><head><meta charset="gb2312"></head><body><p>{zh}</p></body></html>'.encode(
+        "gb18030"
+    )
+    text = _decode(raw, "text/html")
+    assert "\ufffd" not in text
+    assert "中国经济增长放缓" in text
+
+
+def test_decode_survives_header_lying_about_utf8():
+    """头部谎称 utf-8、实际是 GBK 的站点也要解对，不能整页 U+FFFD。"""
+    from airss.feed.content import _decode
+
+    zh = "这是一段中文正文，用来验证字符集嗅探。" * 20
+    raw = f"<html><body><p>{zh}</p></body></html>".encode("gb18030")
+    text = _decode(raw, "text/html; charset=utf-8")
+    assert "\ufffd" not in text
+    assert "验证字符集嗅探" in text
+
+
+def test_decode_respects_bom():
+    from airss.feed.content import _decode
+
+    text = _decode("\ufeff中文正文".encode("utf-8"), "text/html; charset=gb18030")
+    assert text.startswith("中文正文")
+
+
+def test_decode_keeps_utf8_page_intact():
+    from airss.feed.content import _decode
+
+    body = '<html><head><meta charset="utf-8"></head><body><p>纯中文内容</p></body></html>'
+    assert "纯中文内容" in _decode(body.encode("utf-8"), "text/html")
+
+
+def test_extract_strips_percentage_padding_from_media_boxes():
+    """图片占位盒的百分比 padding 要删掉，否则图片下方会多出一整块空白。"""
+    page = (
+        '<html><body><article>'
+        '<figure><div style="padding-bottom:56.22%">'
+        '<img src="https://example.com/a.jpg" width="1535" height="863">'
+        "<p>图像来源，Getty Images</p></div></figure>"
+        "<p>" + "正文内容。" * 60 + "</p>"
+        "</article></body></html>"
+    )
+    result = extract(page, base_url="https://example.com/post")
+    assert result is not None
+    assert "padding-bottom" not in result.html
+    assert "https://example.com/a.jpg" in result.html
+    assert "图像来源" in result.text
+
+
+def test_extract_keeps_other_declarations_in_stripped_style():
+    """只摘掉百分比 padding，同一 style 里的其它声明要留下。"""
+    page = (
+        "<html><body><article>"
+        '<div style="padding-bottom:60%;overflow:hidden;color:red">'
+        '<img src="https://example.com/b.jpg"></div>'
+        "<p>" + "正文内容。" * 60 + "</p>"
+        "</article></body></html>"
+    )
+    result = extract(page, base_url="https://example.com/post")
+    assert result is not None
+    assert "padding-bottom" not in result.html
+    assert "overflow:hidden" in result.html
+    assert "color:red" in result.html
+
+
+def test_extract_keeps_percentage_padding_on_text_blocks():
+    """纯文本块的百分比 padding 是正常排版意图，不能动。"""
+    page = (
+        "<html><body><article>"
+        '<div style="padding-bottom:20%"><p>这是一段带留白的说明文字。</p></div>'
+        "<p>" + "正文内容。" * 60 + "</p>"
+        "</article></body></html>"
+    )
+    result = extract(page, base_url="https://example.com/post")
+    assert result is not None
+    assert "padding-bottom:20%" in result.html
+
+
+def test_strip_aspect_boxes_is_idempotent():
+    """重复清洗不应该有任何变化——入库和读取两侧都会调用它。"""
+    from selectolax.lexbor import LexborHTMLParser
+
+    from airss.feed.content import _strip_aspect_boxes
+
+    html = (
+        '<div style="padding-top:150%"><img src="a.jpg"><p>图注</p></div>'
+        '<div style="padding-bottom:56%;overflow:hidden"><video src="b.mp4"></video></div>'
+    )
+    tree = LexborHTMLParser(html)
+    _strip_aspect_boxes(tree.root)
+    first = tree.root.html or ""
+    tree2 = LexborHTMLParser(first)
+    _strip_aspect_boxes(tree2.root)
+    assert (tree2.root.html or "") == first
+    assert "%" not in first
+
+
+def test_strip_aspect_boxes_handles_media_in_descendants():
+    """媒体藏在更深的子节点里也要认出来，只要节点自己带百分比 padding。"""
+    from selectolax.lexbor import LexborHTMLParser
+
+    from airss.feed.content import _strip_aspect_boxes
+
+    html = (
+        '<div style="padding-bottom:70%"><figure><div class="inner">'
+        '<img src="a.jpg"></div></figure></div>'
+    )
+    tree = LexborHTMLParser(html)
+    _strip_aspect_boxes(tree.root)
+    assert "padding-bottom" not in (tree.root.html or "")
+
+
+def test_clean_stored_html_strips_legacy_aspect_boxes():
+    """v9 之前入库的老正文要靠读取侧清洗，否则用户不重新提取就一直看见空白。"""
+    from airss.feed.content import clean_stored_html
+
+    stored = (
+        '<figure><div style="padding-bottom:56.22%"><img src="a.jpg"></div></figure>'
+        "<p>正文段落</p>"
+    )
+    out = clean_stored_html(stored)
+    assert out is not None
+    assert "padding-bottom" not in out
+    assert "<img" in out
+    assert "正文段落" in out
+
+
+def test_clean_stored_html_keeps_fragment_shape():
+    """不能用 root.html —— 那会把整段正文重新包进 <body>，前端会多出空白边距。"""
+    from airss.feed.content import clean_stored_html
+
+    out = clean_stored_html(
+        '<div style="padding-top:60%"><img src="a.jpg"></div><p>正文</p>'
+    )
+    assert out is not None
+    assert "<body" not in out
+    assert out.startswith("<div")
+
+
+def test_clean_stored_html_is_noop_for_plain_text():
+    """没有百分比 padding 的正文要原样返回，别为每次打开都付解析成本。"""
+    from airss.feed.content import clean_stored_html
+
+    html = "<p>普通正文，没有占位盒。</p>"
+    assert clean_stored_html(html) is html
+    assert clean_stored_html(None) is None
+    assert clean_stored_html("") == ""
+
+
+async def test_get_content_cleans_legacy_aspect_boxes(db, clock):
+    """库里存着的老正文带着占位盒 padding，读出来时就得是干净的。
+
+    这条路径是唯一的读取出口（文章详情、AI 摘要、知识库导入都走它），
+    所以清洗放这里，老数据不用重新提取也能立刻看到效果。
+    """
+    article_id = await make_article(db, clock)
+    legacy = (
+        '<figure><div style="padding-bottom:56.22%">'
+        '<img src="https://example.com/a.jpg"></div></figure>'
+        "<p>" + "正文内容。" * 60 + "</p>"
+    )
+    await db.execute(
+        "INSERT INTO article_contents (article_id, html, text, source, fetched_at) "
+        "VALUES (?, ?, ?, 'fetch', '2026-01-01T00:00:00.000000Z')",
+        (article_id, legacy, "正文内容。" * 60),
+    )
+
+    stored = await get_content(db, article_id)
+
+    assert stored is not None
+    html = str(stored["html"])
+    assert "padding-bottom" not in html
+    assert "<figure>" in html and "<img" in html
+    assert "<body" not in html
+    # text 字段不动：清洗只影响渲染，不影响检索与 AI 输入
+    assert stored["text"] == "正文内容。" * 60
+

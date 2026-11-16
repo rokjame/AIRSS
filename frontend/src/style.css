@@ -1,0 +1,748 @@
+@import 'tailwindcss';
+
+/* 应用用 html.dark 类切换主题（theme.ts），让 Tailwind 的 dark: 变体跟随它，
+   而不是跟随 OS 的 prefers-color-scheme —— 否则两者会不一致。 */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * AIRSS 设计系统内核（impeccable / "The Reading Instrument"）。
+ *
+ * 字面的语义色、字体、缓动来自 design/tokens.ts，由 installDesignTokens() 在
+ * 运行时写入 :root 的行内样式（优先级高于此处）。下面 :root / html.dark 的
+ * 字面值只是首屏与无 JS 环境（jsdom 测试、SSR）的兜底。
+ *
+ * 原则：文字是主角，chrome 退到背景；层级靠字号/字重/留白，不靠彩色卡片、
+ * 渐变徽章、光晕与零 offset 的彩色 halo；阴影只用来澄清状态。
+ */
+@theme {
+  --reading-measure: 68ch;
+  --reading-leading: 1.75;
+  --reading-font-size: 1.0625rem;
+  --sidebar-left-width: 240px;
+  --sidebar-left-collapsed: 64px;
+  --sidebar-right-width: 380px;
+
+  /* AiView 通过 var(--color-*) 直接引用；保留为语义别名，不另立一套色。 */
+  --color-surface: var(--bg-surface);
+  --color-surface-raised: var(--bg-surface-raised);
+  --color-surface-sunken: var(--bg-surface-sunken);
+  --color-border-subtle: var(--border-subtle);
+  --color-text-primary: var(--text-primary);
+  --color-text-secondary: var(--text-secondary);
+  --color-text-muted: var(--text-muted);
+  --color-accent: var(--primary-color, #6366f1);
+
+  /* 单一圆角刻度：覆盖 Tailwind 的 --radius-*，全站 rounded-* 自动对齐。 */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-2xl: 20px;
+  --radius-3xl: 28px;
+}
+
+:root {
+  color-scheme: light;
+
+  --font-sans: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont,
+    'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI',
+    'Microsoft YaHei', sans-serif;
+  --font-serif: 'Iowan Old Style', 'Palatino Linotype', Georgia, 'Songti SC',
+    'STSong', 'Source Han Serif SC', serif;
+  --font-display: 'Plus Jakarta Sans', 'Outfit', -apple-system, BlinkMacSystemFont,
+    'PingFang SC', 'Microsoft YaHei UI', sans-serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', 'Cascadia Code', Menlo, Consolas, monospace;
+
+  --ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-snappy: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-smooth: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --duration-fast: 120ms;
+  --duration-normal: 200ms;
+  --duration-smooth: 320ms;
+  --duration-focal: 560ms;
+
+  /* 现代明朗、通透纯净、高对比度色彩体系 */
+  --bg-surface: #f8fafc;
+  --bg-surface-raised: #ffffff;
+  --bg-surface-sunken: #f1f5f9;
+  --border-subtle: #e2e8f0;
+  --border-glass: rgba(226, 232, 240, 0.8);
+  --text-primary: #0f172a;
+  --text-secondary: #334155;
+  --text-muted: #64748b;
+
+  --shadow-sm: 0 1px 3px 0 rgba(15, 23, 42, 0.04), 0 1px 2px -1px rgba(15, 23, 42, 0.02);
+  --shadow-card: 0 4px 20px -2px rgba(15, 23, 42, 0.05), 0 2px 6px -1px rgba(15, 23, 42, 0.02);
+  --shadow-hover: 0 20px 32px -8px rgba(99, 102, 241, 0.12), 0 8px 16px -4px rgba(15, 23, 42, 0.04);
+  --shadow-glow: 0 4px 14px 0 rgba(99, 102, 241, 0.35);
+
+  --radius-card: 18px;
+  --radius-btn: 12px;
+
+  --glass-blur: 16px;
+  --glass-alpha: 0.85;
+  --glass-panel-bg: rgba(255, 255, 255, 0.85);
+  --glass-border: #e2e8f0;
+  --glass-shadow: 0 8px 32px 0 rgba(31, 38, 135, 0.07);
+}
+
+html.dark {
+  color-scheme: dark;
+
+  --bg-surface: #0b0f19;
+  --bg-surface-raised: #131b2e;
+  --bg-surface-sunken: #0e1524;
+  --border-subtle: #1e293b;
+  --border-glass: rgba(255, 255, 255, 0.08);
+  --text-primary: #f8fafc;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+  --shadow-sm: 0 1px 3px 0 rgba(0, 0, 0, 0.3);
+  --shadow-card: 0 4px 20px -2px rgba(0, 0, 0, 0.4), 0 2px 6px -1px rgba(0, 0, 0, 0.2);
+  --shadow-hover: 0 20px 32px -8px rgba(0, 0, 0, 0.6);
+  --glass-panel-bg: rgba(19, 27, 46, 0.85);
+  --glass-border: #1e293b;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 1rem;
+  font-weight: var(--ui-font-weight, 450);
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+  overscroll-behavior-y: none;
+  font-variant-numeric: tabular-nums;
+  transition: background-color var(--duration-smooth) var(--ease-out),
+    color var(--duration-smooth) var(--ease-out);
+}
+
+/* ---- 全局界面字重与厚度增强（参考油猴脚本 416688 核心物理增强算法） ---- */
+html[data-ui-weight="normal"] body,
+html[data-ui-weight="normal"] button,
+html[data-ui-weight="normal"] input,
+html[data-ui-weight="normal"] select,
+html[data-ui-weight="normal"] textarea,
+html[data-ui-weight="normal"] .ant-btn,
+html[data-ui-weight="normal"] .ant-typography {
+  font-weight: 400 !important;
+  -webkit-text-stroke: 0px !important;
+  text-shadow: none !important;
+}
+
+html[data-ui-weight="medium"] body,
+html[data-ui-weight="medium"] button,
+html[data-ui-weight="medium"] input,
+html[data-ui-weight="medium"] select,
+html[data-ui-weight="medium"] textarea,
+html[data-ui-weight="medium"] .ant-btn,
+html[data-ui-weight="medium"] .ant-typography,
+html[data-ui-weight="medium"] h1,
+html[data-ui-weight="medium"] h2,
+html[data-ui-weight="medium"] h3,
+html[data-ui-weight="medium"] h4,
+html[data-ui-weight="medium"] p,
+html[data-ui-weight="medium"] span {
+  -webkit-text-stroke: var(--ui-text-stroke, 0.15px currentColor);
+}
+
+html[data-ui-weight="semibold"] body,
+html[data-ui-weight="semibold"] button,
+html[data-ui-weight="semibold"] input,
+html[data-ui-weight="semibold"] select,
+html[data-ui-weight="semibold"] textarea,
+html[data-ui-weight="semibold"] .ant-btn,
+html[data-ui-weight="semibold"] .ant-typography,
+html[data-ui-weight="semibold"] h1,
+html[data-ui-weight="semibold"] h2,
+html[data-ui-weight="semibold"] h3,
+html[data-ui-weight="semibold"] h4,
+html[data-ui-weight="semibold"] p,
+html[data-ui-weight="semibold"] span {
+  -webkit-text-stroke: var(--ui-text-stroke, 0.28px currentColor);
+  text-shadow: var(--ui-text-shadow, 0 0 0.4px currentColor);
+}
+
+/* ---- 浏览器表面：没画到的部分也带着设计。craft-floor 的硬性项 ---- */
+::selection {
+  background: color-mix(in srgb, var(--primary-color, #6366f1) 24%, transparent);
+  color: var(--text-primary);
+}
+:focus-visible {
+  outline: 2px solid var(--primary-color, #6366f1);
+  outline-offset: 2px;
+}
+input:focus,
+input:focus-visible,
+textarea:focus,
+textarea:focus-visible,
+select:focus,
+select:focus-visible,
+.ant-select-selector:focus,
+.ant-select-selector:focus-visible {
+  outline: none !important;
+}
+button:focus:not(:focus-visible) {
+  outline: none;
+}
+/* ---- 全局自定义 Tooltip 现代微质感规范 ---- */
+.ant-tooltip {
+  --ant-tooltip-border-radius: 10px;
+}
+.ant-tooltip .ant-tooltip-inner {
+  background-color: #0f172a !important;
+  color: #f8fafc !important;
+  border-radius: 10px !important;
+  font-size: 12px !important;
+  line-height: 1.45 !important;
+  padding: 6px 11px !important;
+  min-height: auto !important;
+  font-weight: 500 !important;
+  letter-spacing: 0.01em !important;
+  box-shadow: 0 6px 18px -2px rgba(15, 23, 42, 0.22), 0 2px 6px -1px rgba(15, 23, 42, 0.1) !important;
+  border: 1px solid rgba(255, 255, 255, 0.08) !important;
+}
+.ant-tooltip .ant-tooltip-arrow::before {
+  background: #0f172a !important;
+}
+html.dark .ant-tooltip .ant-tooltip-inner {
+  background-color: #1e293b !important;
+  color: #f8fafc !important;
+  box-shadow: 0 8px 24px -4px rgba(0, 0, 0, 0.5), 0 2px 8px -2px rgba(0, 0, 0, 0.4) !important;
+  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+}
+html.dark .ant-tooltip .ant-tooltip-arrow::before {
+  background: #1e293b !important;
+}
+
+/* ---- 全局自定义 Select 下拉框规范 ---- */
+.ant-select .ant-select-selector {
+  border-radius: 12px !important;
+  font-size: 12px !important;
+  transition: all 0.2s var(--ease-out) !important;
+}
+/* ---- 全局 Ant Design 组件主题深度自适应规范（覆盖所有模式与主题风格） ---- */
+.ant-select:not(.ant-select-customize-input) .ant-select-selector {
+  background-color: var(--bg-surface-sunken) !important;
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: 12px !important;
+  color: var(--text-primary) !important;
+  transition: all 0.2s var(--ease-out) !important;
+}
+.ant-select:not(.ant-select-disabled):hover .ant-select-selector {
+  border-color: var(--primary-color) !important;
+}
+.ant-select-focused:not(.ant-select-disabled).ant-select:not(.ant-select-customize-input) .ant-select-selector {
+  border-color: var(--primary-color) !important;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary-color) 20%, transparent) !important;
+}
+.ant-select-selection-item {
+  color: var(--text-primary) !important;
+  font-size: 12px !important;
+}
+.ant-select-dropdown {
+  background-color: var(--bg-surface-raised) !important;
+  box-shadow: var(--shadow-card) !important;
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: 14px !important;
+  padding: 4px !important;
+}
+.ant-select-dropdown .ant-select-item {
+  border-radius: 8px !important;
+  font-size: 12px !important;
+  padding: 6px 10px !important;
+  color: var(--text-secondary) !important;
+  transition: all 0.15s ease-out !important;
+}
+.ant-select-dropdown .ant-select-item-option-selected {
+  background-color: color-mix(in srgb, var(--primary-color) 12%, transparent) !important;
+  color: var(--primary-color) !important;
+  font-weight: 600 !important;
+}
+.ant-select-dropdown .ant-select-item-option-active:not(.ant-select-item-option-selected) {
+  background-color: var(--bg-surface-sunken) !important;
+  color: var(--text-primary) !important;
+}
+
+/* ---- 输入框全系列 (Input & Password) ---- */
+.ant-input,
+.ant-input-affix-wrapper {
+  background-color: var(--bg-surface-sunken) !important;
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: 12px !important;
+  color: var(--text-primary) !important;
+  font-size: 12px !important;
+  transition: all 0.2s var(--ease-out) !important;
+}
+.ant-input:hover,
+.ant-input-affix-wrapper:hover {
+  border-color: var(--primary-color) !important;
+}
+.ant-input:focus,
+.ant-input-focused,
+.ant-input-affix-wrapper-focused {
+  border-color: var(--primary-color) !important;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary-color) 20%, transparent) !important;
+  background-color: var(--bg-surface-raised) !important;
+}
+.ant-input-affix-wrapper .ant-input {
+  background-color: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+}
+
+/* ---- 按钮全系列 (Button) ---- */
+.ant-btn {
+  border-radius: 12px !important;
+  font-size: 12px !important;
+  font-weight: 600 !important;
+  transition: all 0.2s var(--ease-out) !important;
+}
+.ant-btn-default {
+  background-color: var(--bg-surface-sunken) !important;
+  border-color: var(--border-subtle) !important;
+  color: var(--text-secondary) !important;
+  box-shadow: var(--shadow-sm) !important;
+}
+.ant-btn-default:hover:not(:disabled) {
+  background-color: var(--bg-surface-raised) !important;
+  border-color: color-mix(in srgb, var(--primary-color) 35%, var(--border-subtle)) !important;
+  color: var(--text-primary) !important;
+}
+.ant-btn-primary {
+  background-color: var(--primary-color) !important;
+  border-color: var(--primary-color) !important;
+  color: #ffffff !important;
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--primary-color) 30%, transparent) !important;
+}
+.ant-btn-primary:hover:not(:disabled) {
+  opacity: 0.92 !important;
+  background-color: var(--primary-color) !important;
+  border-color: var(--primary-color) !important;
+}
+
+/* ---- 数据表格主题深度自适应 (Table) ---- */
+.ant-table-wrapper .ant-table {
+  background: var(--bg-surface-raised) !important;
+  color: var(--text-primary) !important;
+  border-radius: 14px !important;
+  border: 1px solid var(--border-subtle) !important;
+  overflow: hidden !important;
+}
+.ant-table-thead > tr > th {
+  background: var(--bg-surface-sunken) !important;
+  border-bottom: 1px solid var(--border-subtle) !important;
+  color: var(--text-muted) !important;
+  font-weight: 700 !important;
+  font-size: 11px !important;
+  text-transform: uppercase !important;
+  letter-spacing: 0.03em !important;
+}
+.ant-table-tbody > tr > td {
+  border-bottom: 1px solid var(--border-subtle) !important;
+  color: var(--text-primary) !important;
+  font-size: 12px !important;
+  background: transparent !important;
+  transition: background-color 0.15s ease-out !important;
+}
+.ant-table-tbody > tr:hover > td,
+.ant-table-tbody > tr.ant-table-row-hover > td {
+  background: color-mix(in srgb, var(--primary-color) 5%, var(--bg-surface-raised)) !important;
+}
+
+/* ---- 分页器全套主题样式 (Pagination) ---- */
+.ant-pagination {
+  color: var(--text-secondary) !important;
+  font-size: 12px !important;
+}
+.ant-pagination-item {
+  background: var(--bg-surface-sunken) !important;
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: 10px !important;
+  color: var(--text-secondary) !important;
+  font-weight: 600 !important;
+  transition: all 0.15s ease-out !important;
+}
+.ant-pagination-item a {
+  color: var(--text-secondary) !important;
+}
+.ant-pagination-item:hover {
+  border-color: var(--primary-color) !important;
+  background: var(--bg-surface-raised) !important;
+}
+.ant-pagination-item:hover a {
+  color: var(--primary-color) !important;
+}
+.ant-pagination-item-active {
+  background: var(--primary-color) !important;
+  border-color: var(--primary-color) !important;
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--primary-color) 30%, transparent) !important;
+}
+.ant-pagination-item-active a {
+  color: #ffffff !important;
+}
+.ant-pagination-prev button,
+.ant-pagination-next button {
+  background: var(--bg-surface-sunken) !important;
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: 10px !important;
+  color: var(--text-secondary) !important;
+  transition: all 0.15s ease-out !important;
+}
+.ant-pagination-prev:hover button,
+.ant-pagination-next:hover button {
+  background: var(--bg-surface-raised) !important;
+  border-color: var(--primary-color) !important;
+  color: var(--primary-color) !important;
+}
+
+/* ---- 模态框全套主题样式 (Modal) ---- */
+.ant-modal-content {
+  background-color: var(--bg-surface-raised) !important;
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: 20px !important;
+  box-shadow: var(--shadow-card) !important;
+  color: var(--text-primary) !important;
+}
+.ant-modal-header {
+  background-color: transparent !important;
+  border-bottom: 1px solid var(--border-subtle) !important;
+  padding-bottom: 12px !important;
+}
+.ant-modal-title {
+  color: var(--text-primary) !important;
+  font-weight: 700 !important;
+}
+.ant-modal-footer {
+  border-top: 1px solid var(--border-subtle) !important;
+  padding-top: 12px !important;
+}
+.ant-modal-close {
+  color: var(--text-muted) !important;
+}
+.ant-modal-close:hover {
+  color: var(--text-primary) !important;
+}
+
+/* ---- 全局自定义 DatePicker 日历选择器主题规范 ---- */
+.ant-picker {
+  background-color: var(--bg-surface-sunken) !important;
+  border-color: var(--border-subtle) !important;
+  border-radius: 12px !important;
+  color: var(--text-primary) !important;
+}
+.ant-picker .ant-picker-input > input {
+  color: var(--text-primary) !important;
+  font-size: 12px !important;
+}
+.ant-picker:hover,
+.ant-picker-focused {
+  border-color: var(--primary-color) !important;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary-color) 20%, transparent) !important;
+}
+.ant-picker-dropdown {
+  border-radius: 16px !important;
+  box-shadow: 0 12px 32px -4px rgba(15, 23, 42, 0.16) !important;
+}
+.ant-picker-dropdown .ant-picker-panel-container {
+  background-color: var(--bg-surface-raised) !important;
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: 16px !important;
+  color: var(--text-primary) !important;
+}
+.ant-picker-dropdown .ant-picker-header,
+.ant-picker-dropdown .ant-picker-content th {
+  color: var(--text-muted) !important;
+}
+.ant-picker-dropdown .ant-picker-cell {
+  color: var(--text-secondary) !important;
+}
+.ant-picker-dropdown .ant-picker-cell-in-view {
+  color: var(--text-primary) !important;
+}
+.ant-picker-dropdown .ant-picker-cell-selected .ant-picker-cell-inner {
+  background-color: var(--primary-color) !important;
+  color: #ffffff !important;
+  border-radius: 8px !important;
+}
+.ant-picker-dropdown .ant-picker-cell-today .ant-picker-cell-inner::before {
+  border-color: var(--primary-color) !important;
+  border-radius: 8px !important;
+}
+
+/* ---- 开关控制器主题深度自适应 (Switch) ---- */
+.ant-switch {
+  background-color: color-mix(in srgb, var(--text-muted) 35%, transparent) !important;
+}
+.ant-switch.ant-switch-checked {
+  background-color: var(--primary-color) !important;
+}
+.ant-switch.ant-switch-checked:hover:not(.ant-switch-disabled) {
+  background-color: color-mix(in srgb, var(--primary-color) 88%, black) !important;
+}
+
+/* ---- 滑块控件主题深度自适应 (Slider) ---- */
+.ant-slider .ant-slider-rail {
+  background-color: var(--border-subtle) !important;
+}
+.ant-slider .ant-slider-track {
+  background-color: var(--primary-color) !important;
+}
+.ant-slider .ant-slider-handle::after {
+  box-shadow: 0 0 0 2px var(--primary-color) !important;
+  background-color: var(--bg-surface-raised) !important;
+}
+.ant-slider .ant-slider-handle:hover::after,
+.ant-slider .ant-slider-handle:focus::after {
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--primary-color) 30%, transparent) !important;
+}
+.ant-slider .ant-slider-dot-active {
+  border-color: var(--primary-color) !important;
+}
+.ant-slider-mark-text-active {
+  color: var(--primary-color) !important;
+}
+
+/* ---- 复选框与单选框 (Checkbox & Radio) ---- */
+.ant-checkbox-checked .ant-checkbox-inner {
+  background-color: var(--primary-color) !important;
+  border-color: var(--primary-color) !important;
+}
+.ant-checkbox:hover .ant-checkbox-inner {
+  border-color: var(--primary-color) !important;
+}
+.ant-radio-checked .ant-radio-inner {
+  border-color: var(--primary-color) !important;
+  background-color: var(--primary-color) !important;
+}
+
+/* ---- 气泡确认与弹出面板 (Popconfirm & Popover) ---- */
+.ant-popover-inner {
+  background-color: var(--bg-surface-raised) !important;
+  color: var(--text-primary) !important;
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: 14px !important;
+  box-shadow: var(--shadow-card) !important;
+}
+.ant-popover-message-title {
+  color: var(--text-primary) !important;
+}
+.ant-popover-arrow::before {
+  background: var(--bg-surface-raised) !important;
+}
+
+/* ---- 标签主题自适应 (Tag) ---- */
+.ant-tag {
+  border-radius: 8px !important;
+  font-size: 11px !important;
+  font-weight: 500 !important;
+}
+
+/* ---- 加载中指示器 (Spin) ---- */
+.ant-spin {
+  color: var(--primary-color) !important;
+}
+.ant-spin-dot-item {
+  background-color: var(--primary-color) !important;
+}
+/* 有自定义 focus 处理的控件（Tailwind 的 focus:ring 等）让位给全局轮廓的补充，
+   这里只保证「键盘能看见焦点」，不覆盖组件自身的 focus 态。 */
+a {
+  text-underline-offset: 3px;
+}
+h1, h2, h3, h4 {
+  text-wrap: balance;
+}
+p {
+  text-wrap: pretty;
+}
+
+/* ---- 滚动条：从语义色阶取色，不用半透明灰 ---- */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text-muted) 38%, transparent);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--text-muted) 62%, transparent);
+}
+* {
+  scrollbar-color: color-mix(in srgb, var(--text-muted) 38%, transparent) transparent;
+  scrollbar-width: thin;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* ---- 表面类：现代浮动卡片与轻质感面板 ---- */
+.glass-panel,
+.glass-card {
+  background: var(--bg-surface-raised);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-card, 18px);
+  box-shadow: var(--shadow-card);
+  transition: transform 0.25s var(--ease-out), box-shadow 0.25s var(--ease-out), border-color 0.25s var(--ease-out);
+}
+.glass-card-hover:hover {
+  box-shadow: var(--shadow-hover);
+  border-color: color-mix(in srgb, var(--primary-color, #6366f1) 25%, var(--border-subtle));
+}
+
+/* 粘性头部玻璃拟态 */
+.glass-header {
+  background: color-mix(in srgb, var(--bg-surface-raised) calc(var(--glass-alpha, 0.85) * 100%), transparent);
+  backdrop-filter: blur(var(--glass-blur, 16px));
+  -webkit-backdrop-filter: blur(var(--glass-blur, 16px));
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+/* 环境微光氛围：多点柔和弥散高斯渐变，跟随主题主色调营造灵动呼吸感 */
+.ambient-glow {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background:
+    radial-gradient(circle at 8% 10%, color-mix(in srgb, var(--primary-color) 6%, transparent) 0%, transparent 45%),
+    radial-gradient(circle at 92% 85%, color-mix(in srgb, var(--primary-color) 4%, transparent) 0%, transparent 45%),
+    radial-gradient(circle at 50% 50%, color-mix(in srgb, var(--primary-color) 2%, transparent) 0%, transparent 60%);
+}
+html.dark .ambient-glow {
+  background:
+    radial-gradient(circle at 8% 10%, color-mix(in srgb, var(--primary-color) 10%, transparent) 0%, transparent 50%),
+    radial-gradient(circle at 92% 85%, color-mix(in srgb, var(--primary-color) 8%, transparent) 0%, transparent 50%);
+}
+
+/* 交互过渡 */
+.spring-transition {
+  transition: color var(--duration-normal) var(--ease-out),
+    background-color var(--duration-normal) var(--ease-out),
+    border-color var(--duration-normal) var(--ease-out),
+    opacity var(--duration-normal) var(--ease-out),
+    box-shadow var(--duration-normal) var(--ease-out),
+    transform var(--duration-normal) var(--ease-out);
+}
+.spring-transform {
+  transition: transform var(--duration-normal) var(--ease-out);
+}
+
+/* 现代灵动主按钮样式：纯粹跟随设计系统强调色 */
+.btn-primary-gradient {
+  background: var(--primary-color);
+  color: #ffffff;
+  box-shadow: 0 4px 14px 0 color-mix(in srgb, var(--primary-color) 30%, transparent);
+  transition: all 0.2s var(--ease-out);
+}
+.btn-primary-gradient:hover:not(:disabled) {
+  box-shadow: 0 6px 20px 0 color-mix(in srgb, var(--primary-color) 40%, transparent);
+  opacity: 0.94;
+}
+.btn-primary-gradient:active:not(:disabled) {
+  opacity: 0.90;
+  transform: scale(0.98);
+}
+
+/* ---- 移动端抽屉：实底，不用硬编码色 ---- */
+.mobile-sidebar-drawer .ant-drawer-content {
+  background-color: var(--bg-surface-raised) !important;
+  color: var(--text-primary) !important;
+}
+.mobile-sidebar-drawer .ant-drawer-mask {
+  background-color: rgba(0, 0, 0, 0.45) !important;
+}
+.mobile-sidebar-drawer .ant-drawer-content-wrapper {
+  box-shadow: 10px 0 35px -5px rgba(0, 0, 0, 0.18) !important;
+}
+
+/* ---- 唯一的动效瞬间：移动端视图滑入。指数 ease-out，exit 快于 enter ---- */
+.assistant-slide-enter-active {
+  transition: transform var(--duration-smooth) var(--ease-out), opacity var(--duration-normal) var(--ease-out);
+}
+.assistant-slide-leave-active {
+  transition: transform var(--duration-fast) var(--ease-out), opacity var(--duration-fast) var(--ease-out);
+}
+.assistant-slide-enter-from,
+.assistant-slide-leave-to {
+  transform: translateX(100%);
+  opacity: 0;
+}
+
+@media (max-width: 1023px) {
+  .reader-slide-enter-active {
+    transition: transform var(--duration-smooth) var(--ease-out), opacity var(--duration-normal) var(--ease-out);
+  }
+  .reader-slide-leave-active {
+    transition: transform var(--duration-fast) var(--ease-out), opacity var(--duration-fast) var(--ease-out);
+  }
+  .reader-slide-enter-from,
+  .reader-slide-leave-to {
+    transform: translateX(24px);
+    opacity: 0;
+  }
+}
+
+.fade-enter-active {
+  transition: opacity var(--duration-normal) var(--ease-out);
+}
+.fade-leave-active {
+  transition: opacity var(--duration-fast) var(--ease-out);
+}
+.fade-enter-from,
+.fade-leave-to {
+  opacity: 0;
+}
+
+/* ---- 减弱动态：媒体查询 + 用户开关双通道 ---- */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+.reduce-motion *,
+.reduce-motion *::before,
+.reduce-motion *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+}
+
+/* 骨架/加载：用极淡的呼吸（唯一保留的循环动效，用于「正在发生」的状态），
+   不用 animate-pulse 的默认强闪。 */
+@keyframes ds-shimmer {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 0.9; }
+}
+.ds-loading {
+  animation: ds-shimmer 1.6s var(--ease-in-out, ease-in-out) infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ds-loading { animation: none; }
+}
+.reduce-motion .ds-loading { animation: none; }
