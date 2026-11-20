@@ -742,6 +742,85 @@ def test_extract_absolutizes_links_inside_telegram_text():
     assert "https://t.me/s/abc" in result.html
 
 
+def test_extract_turns_telegram_br_into_paragraphs():
+    """正文用 <br> 分段，前端只给 <p> 加首行缩进与段间距。"""
+    result = extract(_TELEGRAM_WIDGET, base_url="https://t.me/tnews365/35777")
+    assert result is not None
+    paragraphs = result.html.count("<p>")
+    assert paragraphs == 2
+    assert "<br" not in result.html
+    assert "<p>本条正文第一段。</p>" in result.html
+    # 行内标记留在段落里，不能拆散
+    assert "<p>第二段带一个<a" in result.html
+
+
+def test_extract_keeps_telegram_blockquote_out_of_paragraphs():
+    """引用块自己就是一段，再套一层 <p> 会嵌套两层段落。"""
+    html = _TELEGRAM_WIDGET.replace(
+        "本条正文第一段。",
+        "<blockquote>被引用的一句话。</blockquote>开头的话。",
+    )
+    result = extract(html, base_url="https://t.me/tnews365/35777")
+    assert result is not None
+    assert "<blockquote>被引用的一句话。</blockquote>" in result.html
+    assert "<p><blockquote>" not in result.html
+    assert "<p>开头的话。" in result.html
+
+
+def test_extract_does_not_emit_nested_telegram_text_twice():
+    """t.me 会把正文 div 自己再套一层同名 div，两层都收就读两遍。"""
+    doubled = _TELEGRAM_WIDGET.replace(
+        '<div class="tgme_widget_message_text js-message_text" dir="auto">本条正文第一段。',
+        '<div class="tgme_widget_message_text js-message_text" dir="auto">'
+        '<div class="tgme_widget_message_text js-message_text" dir="auto">本条正文第一段。',
+    ).replace(
+        "第二段带一个<a href=\"/s/abc\">站内链接</a>。</div>",
+        "第二段带一个<a href=\"/s/abc\">站内链接</a>。</div></div>",
+    )
+    result = extract(doubled, base_url="https://t.me/tnews365/35777")
+    assert result is not None
+    assert result.html.count("本条正文第一段") == 1
+    assert result.text.count("本条正文第一段") == 1
+
+
+def test_needs_full_text_recognises_unparagraphed_telegram_body():
+    """老版本存下的 div + <br> 正文没有段落，缩进不生效，要重抓。"""
+    from airss.feed.content import needs_full_text
+
+    # 判据在 get_content 里消毒前算好，needs_full_text 只读标志位：
+    # 消毒会把 class 全剥掉，净化后的 html 里已经看不出原始结构。
+    legacy = {
+        "html": "<div>第一段<br>第二段</div>",
+        "text": "第一段 第二段",
+        "source": "fetch",
+        "unparagraphed": True,
+    }
+    assert needs_full_text(legacy) is True
+    fresh = {
+        "html": "<p>第一段</p><p>第二段</p>",
+        "text": "第一段 第二段",
+        "source": "fetch",
+        "unparagraphed": False,
+    }
+    assert needs_full_text(fresh) is False
+
+
+def test_unparagraphed_telegram_body_detection():
+    """只有「小部件 class + 一个 <p> 都没有」才算法老格式。"""
+    from airss.feed.content import _is_unparagraphed_telegram_html
+
+    assert (
+        _is_unparagraphed_telegram_html(
+            '<div class="tgme_widget_message_text js-message_text">第一段<br>第二段</div>'
+        )
+        is True
+    )
+    # 新版抽取的产物：拆成了段落，也不带小部件 class
+    assert _is_unparagraphed_telegram_html("<p>第一段</p><p>第二段</p>") is False
+    # 普通网站的正文不带这个 class，不该被当成老数据反复重抓
+    assert _is_unparagraphed_telegram_html("<div>一段話<br>另一段</div>") is False
+
+
 def test_is_telegram_menu_text_spots_legacy_junk():
     """老版本把按钮排当成正文存了下来，这些条目必须重抓。"""
     from airss.feed.content import is_telegram_menu_text

@@ -111,6 +111,15 @@ _TELEGRAM_NOISE = (
 _TELEGRAM_MIN_CHARS = 10
 # 老版本抓 t.me 时唯一能拿到的文字，用来认出"存成正文的一排按钮"。
 _TELEGRAM_MENU_MARKERS = ("View In Channel", "View in Channel")
+# 一条消息的正文容器。正文用 <br> 分段、整体只有一个 div，前端只给 <p> 加
+# 首行缩进与段间距，所以抽取时要把它拆成真正的段落。
+# 实测 114 条消息：br 635 个、a 276 个、b 169 个，块级元素只有 9 个 blockquote
+# 与 2 个 div。
+_TELEGRAM_TEXT_CLASS = "tgme_widget_message_text"
+# 这些块级元素自己就是一段，要原样保留；再往 <p> 里塞会嵌套两次。
+_KEPT_BLOCK_TAGS = frozenset({"blockquote", "pre", "table", "ul", "ol"})
+# 纯包装用的 div/span 要拆掉，里面的文字与 <br> 才能并进同一套段落切分。
+_FLAT_WRAPPER_TAGS = frozenset({"div", "p", "span", "section"})
 
 # 一条消息里的媒体块，按文档顺序取。图片用背景图铺；视频是 <video> 套在播放器
 # 链接里；文件/语音是文档卡片；投票是选项列表。
@@ -238,7 +247,8 @@ def _extract_telegram(tree: LexborHTMLParser, *, base_url: str | None) -> Extrac
 
     小部件的结构：`.tgme_widget_message` 里依次是头像、频道名、被引用的上一条、
     媒体、本条正文、页脚。只有 `.js-message_text` 是这条消息自己的内容。
-    正文里可能有 `<br>` 与链接，没有 `<p>`，所以不走段落密度打分。
+    正文用 `<br>` 分段、没有 `<p>`，所以不走段落密度打分；这里把 `<br>` 换成
+    段落，前端才有东西可套首行缩进。
 
     媒体按文档顺序穿插着重建，不能先图后文——相册帖里图片夹在几段文字中间，
     统一提到开头会读成两组不相干的内容。
@@ -257,10 +267,7 @@ def _extract_telegram(tree: LexborHTMLParser, *, base_url: str | None) -> Extrac
     for node, kind in _telegram_blocks(message):
         if kind == "text":
             _absolutize_links(node, base_url or "https://t.me")
-            wrapper = LexborHTMLParser(f"<body><div>{node.html or ''}</div></body>")
-            block = wrapper.body.first_child if wrapper.body is not None else None
-            if block is not None:
-                parts.append(block.html or "")
+            parts.append(_telegram_paragraphs(node))
             continue
         html = _telegram_media_html(node, kind=kind, post=post)
         if html:
@@ -278,19 +285,86 @@ def _extract_telegram(tree: LexborHTMLParser, *, base_url: str | None) -> Extrac
     return ExtractedContent(html=fragment, text=text)
 
 
+def _telegram_paragraphs(node: LexborNode) -> str:
+    """把正文里的 `<br>` 分段还原成 `<p>`。
+
+    Telegram 的正文是一整块 div，段落之间只有 `<br>`，而首行缩进与段间距都挂在
+    `<p>` 上。原样搬过来读者会看到一坨没有段落、也没有缩进的文字。
+
+    `<blockquote>` 这类块级元素自己就是一段，原样留着；纯包装的 div/span 拆开，
+    里面的文字与 `<br>` 并进同一套切分。空段落（连续 `<br>`、只剩空白）丢掉。
+    """
+    blocks: list[str] = []
+    buffer: list[str] = []
+
+    def flush() -> None:
+        html = "".join(buffer).strip()
+        buffer.clear()
+        if html and _has_visible_text(html):
+            blocks.append(f"<p>{html}</p>")
+
+    def walk(parent: LexborNode) -> None:
+        child = parent.first_child
+        while child is not None:
+            tag = str(child.tag or "")
+            if tag == "-text":
+                buffer.append(child.html or "")
+            elif tag == "br":
+                flush()
+            elif tag in _KEPT_BLOCK_TAGS:
+                flush()
+                blocks.append(child.html or "")
+            elif tag in _FLAT_WRAPPER_TAGS:
+                # span 是行内的，拆开后不能断段；div/p 即使没有 <br> 也是一段。
+                is_block = tag != "span" or child.css_first("br") is not None
+                walk(child)
+                if is_block:
+                    flush()
+            else:
+                buffer.append(child.html or "")
+            child = child.next
+
+    walk(node)
+    flush()
+    return "".join(blocks)
+
+
+def _has_visible_text(fragment: str) -> bool:
+    """这一小段 HTML 里有没有能读的字。只用来丢掉空段落。"""
+    tree = LexborHTMLParser(f"<body>{fragment}</body>")
+    if tree.body is None:
+        return False
+    return bool(_normalized_text(tree.body))
+
+
+def _inside_text_block(node: LexborNode) -> bool:
+    """node 是否已经套在另一个正文容器里。
+
+    t.me 会把正文 div 自己再套一层同名 div，`css("*")` 两层都能选中。都收就会
+    把同一条消息的正文写两遍。
+    """
+    parent = node.parent
+    while parent is not None:
+        if _TELEGRAM_TEXT_CLASS in (parent.attributes.get("class") or "").split():
+            return True
+        parent = parent.parent
+    return False
+
+
 def _telegram_blocks(message: LexborNode) -> Iterator[tuple[LexborNode, str]]:
     """按文档顺序吐出正文节点与媒体节点。
 
     用 `css("*")` 遍历而不是 `iter()`：后者只给直接子节点，而正文与媒体都嵌在
-    气泡的几层包装里。
+    气泡的几层包装里。嵌套的同名正文容器只取最外层一次。
     """
     for node in message.css("*"):
         classes = (node.attributes.get("class") or "").split()
-        if "tgme_widget_message_text" in classes:
-            yield node, "text"
+        if _TELEGRAM_TEXT_CLASS in classes:
+            if not _inside_text_block(node):
+                yield node, "text"
             continue
         kind = _telegram_media_kind(classes)
-        if kind is not None:
+        if kind is not None and not _inside_text_block(node):
             yield node, kind
 
 
@@ -746,6 +820,10 @@ async def get_content(db: Database, article_id: int) -> dict[str, object] | None
     # 页面的片段，`<img src="/a.png">` 在浏览器里会解析成我们自己的 /a.png。
     # 整页抽取那条路（_absolutize_links）已经处理过，这里补上 RSS 直出这条。
     # 跟着一起 JOIN 出来而不是再查一次：批量报告会连着调几十次。
+    #
+    # 老版 Telegram 正文的识别必须在消毒前做：消毒会剥掉所有 class
+    # （`sanitize._keep_class` 只留 language-* 与 math），消毒之后就再也看不出
+    # 这行是不是那个 div + `<br>` 的原始结构了。
     return {
         # html 要经过两道处理才交给前端：消毒（源里可能带 <script>/onerror）
         # 与占位盒清洗。消毒必须在最后一步，否则清洗自己写出的属性也会被削掉。
@@ -754,6 +832,7 @@ async def get_content(db: Database, article_id: int) -> dict[str, object] | None
         "source": row["source"],
         "fetched_at": row["fetched_at"],
         "error": row["error"],
+        "unparagraphed": _is_unparagraphed_telegram_html(str(row["html"] or "")),
     }
 
 
@@ -799,15 +878,29 @@ def needs_full_text(stored: dict[str, object] | None) -> bool:
     - `feed`：订阅源自己给了长文（content:encoded），也没必要抓。
     - `excerpt`：订阅源只给了摘要，需要补抓。
 
-    例外是老版本把 Telegram 页面的操作按钮存成了正文：那时 source 也是
-    `fetch`，但内容只有一排 Download / Context / Embed。这种必须重抓，
-    否则用户点开永远是空的。
+    两种老版本存下的 Telegram 正文要自救重抓：
+    - 存成了一排操作按钮（Download / Context / Embed），点开是一片空白；
+    - 正文原样搬了 div 加一串 `<br>`，没有段落。首行缩进与段间距都挂在 `<p>`
+      上，这种正文挤成一整块，缩进和段距全都不生效。
     """
     if stored is None or not stored.get("html"):
         return True
     if is_telegram_menu_text(str(stored.get("text") or "")):
         return True
+    # 老数据只能靠 get_content 在消毒前算好的标志位，净化后的 html 里
+    # 已经看不到小部件 class 了。
+    if stored.get("unparagraphed"):
+        return True
     return stored.get("source") == "excerpt"
+
+
+def _is_unparagraphed_telegram_html(html: str) -> bool:
+    """这版正文是不是老抽取留下的「div + `<br>`」Telegram 正文。
+
+    新抽取会把 `<br>` 拆成 `<p>`，产物里不会再出现 `tgme_widget_message_text`
+    这个类名；只要还在，就一定是老格式，重抓一次就能拿到带段落的版本。
+    """
+    return _TELEGRAM_TEXT_CLASS in html and "<p" not in html
 
 
 async def article_url(db: Database, article_id: int) -> str | None:
