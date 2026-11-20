@@ -22,6 +22,7 @@ import { useAssistantStore } from '@/stores/assistant'
 import { useFeedStore } from '@/stores/feed'
 import { useSettingsStore } from '@/stores/settings'
 import { convertHtml, convertText } from '@/utils/chinese'
+import { collapseBlankPosters } from '@/utils/blankPoster'
 import { isLikelyExcerpt } from '@/utils/content'
 import { mediaCacheEnabled, proxyImagesInHtml } from '@/utils/mediaProxy'
 import { resolveViewMode } from '@/utils/viewMode'
@@ -87,6 +88,21 @@ watch(
     if (next) locate(next.text)
   },
 )
+
+// 正文渲染后收一遍纯色封面。
+// 要盯三个信号，缺一个都会漏：
+//   html      —— 换文章时 div 复用，节点不变但内容重绘
+//   loading   —— 骨架屏撤掉的那一刻正文才出现
+//   bodyEl    —— 正文已经在手上时组件才挂载，前两个都不会再变，
+//                只有这个 null → 元素 的变化能通知到
+// 不用 onMounted：它跑在骨架屏那一支还占着位置的时候，bodyEl 是 null。
+// flush: 'post' 让回调落在 DOM 更新之后，拿得到真实的节点。
+async function collapseCovers(): Promise<void> {
+  const root = bodyEl.value
+  if (root) await collapseBlankPosters(root)
+}
+
+watch([html, () => props.loading, bodyEl], collapseCovers, { flush: 'post' })
 
 function locate(text: string): void {
   const root = bodyEl.value
@@ -578,6 +594,32 @@ function onContentClick(event: MouseEvent): void {
   font-size: 0.85em;
   line-height: 1.6;
   color: var(--text-muted);
+}
+
+/* 纯色封面折叠后剩下的那行文字链（见 utils/blankPoster）。它替代了一张
+   占掉半屏的黑方块，所以不能再占版面：一行小字、跟图注同阶、悬停才提示可点。 */
+.reading-body :deep(.cover-only) {
+  margin: 1.25em 0;
+}
+
+.reading-body :deep(.cover-link) {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.4em;
+  font-size: 0.85em;
+  color: var(--text-muted);
+  text-decoration: none;
+  transition: color 0.16s var(--ease-out);
+}
+
+.reading-body :deep(.cover-link)::before {
+  content: '▸';
+}
+
+.reading-body :deep(.cover-link:hover) {
+  color: var(--primary-color);
+  text-decoration: underline;
+  text-underline-offset: 0.25em;
 }
 
 /* 引用跳转高亮：唯一被设计过的「应答」瞬间，指数 ease-out */
