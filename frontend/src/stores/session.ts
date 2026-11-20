@@ -9,6 +9,7 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 
 import { api, ApiError, type AuthStatus, type User } from '@/api'
+import { clear as clearContentCache } from '@/utils/contentCache'
 
 export const useSessionStore = defineStore('session', () => {
   const status = ref<AuthStatus | null>(null)
@@ -57,12 +58,15 @@ export const useSessionStore = defineStore('session', () => {
     try {
       await api.logout()
     } finally {
+      // 正文缓存不清会给下一个登录的人看到上一个账号读过什么
+      clearContentCache()
       status.value = { authenticated: false, user: null, registration_open: true, needs_setup: false }
     }
   }
 
   /** 由轮询/请求的 401 调用，避免过期会话反复弹出错误 */
   function invalidate(): void {
+    clearContentCache()
     status.value = { authenticated: false, user: null, registration_open: true, needs_setup: false }
   }
 

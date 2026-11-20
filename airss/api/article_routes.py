@@ -319,12 +319,17 @@ async def get_article_content(
     article_id: int,
     user: CurrentUser,
     force: bool = False,
+    local_only: bool = False,
 ) -> ContentResponse:
-    """正文。没有缓存、只有摘要或指定 force=True 时抓一次并落库（失败只记录，不抛 5xx）。兼容 GET 与 POST。"""
+    """正文。没有缓存、只有摘要或指定 force=True 时抓一次并落库（失败只记录，不抛 5xx）。兼容 GET 与 POST。
+
+    local_only=True 时只读库内已有正文，绝不发起站外请求，也不写失败记录——
+    预取这类「用户还没表达想看」的调用必须用它，否则会在后台替用户抓外站。
+    """
     db, clock = _ctx(request)
     await _require_article(db, user_id=user.id, article_id=article_id)
     stored = await feed_content.get_content(db, article_id)
-    if force or feed_content.needs_full_text(stored):
+    if not local_only and (force or feed_content.needs_full_text(stored)):
         stored = await feed_content.fetch_full_content(db, article_id, force=force, now=clock)
     return _content_response(stored)
 

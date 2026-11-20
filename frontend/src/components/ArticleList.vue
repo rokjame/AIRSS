@@ -26,6 +26,7 @@ import { useSettingsStore } from '@/stores/settings'
 import { useUiStore } from '@/stores/ui'
 import { convertText } from '@/utils/chinese'
 import { excerptAround, highlightSegments } from '@/utils/highlight'
+import { hoverEnd, hoverReset, hoverStart } from '@/utils/hoverPrefetch'
 
 const props = defineProps<{ articles: Article[]; loading?: boolean; loadingMore?: boolean }>()
 const emit = defineEmits<{ open: [Article]; loadMore: [] }>()
@@ -170,6 +171,17 @@ function openMenu(event: MouseEvent, article: Article): void {
   menu.value = { article, x, y }
 }
 
+/**
+ * 悬停预取只对桌面端有意义。
+ *
+ * 触屏没有「悬停」这个状态，移动端的 mouseenter 常常是点击带出来的，
+ * 绑上去等于替用户多抓一次外站。
+ */
+function onRowEnter(article: Article): void {
+  if (ui.isMobile) return
+  hoverStart(article.id)
+}
+
 function closeMenu(): void {
   menu.value = null
 }
@@ -273,7 +285,10 @@ watch(
   () => closeMenu(),
 )
 
-function timeLabel(iso: string): string {  const date = new Date(iso)
+onBeforeUnmount(hoverReset)
+
+function timeLabel(iso: string): string {
+  const date = new Date(iso)
   if (Number.isNaN(date.getTime())) return ''
   const now = Date.now()
   const diff = now - date.getTime()
@@ -377,6 +392,8 @@ function cleanSummary(title: string | null | undefined, summary: string | null |
         :data-testid="`article-row-${article.id}`"
         @click="emit('open', article)"
         @contextmenu="openMenu($event, article)"
+        @mouseenter="onRowEnter(article)"
+        @mouseleave="hoverEnd(article.id)"
       >
         <!-- 左侧 Accent 强调线：选中态常亮，未读态显现主色指示条 -->
         <div

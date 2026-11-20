@@ -660,8 +660,14 @@ export const api = {
   },
   counts: () => http.get<UnreadCounts>('/api/articles/counts'),
   article: (id: number) => http.get<ArticleDetail>(`/api/articles/${id}`),
-  articleContent: (id: number, force: boolean = false) =>
-    http.get<ArticleContent>(`/api/articles/${id}/content${force ? '?force=true' : ''}`),
+  articleContent: (id: number, force: boolean = false, localOnly: boolean = false) => {
+    const params = new URLSearchParams()
+    if (force) params.set('force', 'true')
+    // local_only 只读库内正文：预取必须带它，否则会在后台替用户抓外站
+    if (localOnly) params.set('local_only', 'true')
+    const query = params.toString()
+    return http.get<ArticleContent>(`/api/articles/${id}/content${query ? `?${query}` : ''}`)
+  },
   fetchArticleFullContent: async (id: number) => {
     try {
       return await http.post<ArticleContent>(`/api/articles/${id}/fetch-content`)

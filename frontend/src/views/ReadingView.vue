@@ -33,6 +33,7 @@ import { useSettingsStore } from '@/stores/settings'
 import { useUiStore } from '@/stores/ui'
 import { convertText } from '@/utils/chinese'
 import { isLikelyExcerpt } from '@/utils/content'
+import * as contentCache from '@/utils/contentCache'
 import { readProgress, saveProgress } from '@/utils/readingProgress'
 
 const props = defineProps<{ filter: Filter; articleId?: number }>()
@@ -257,25 +258,42 @@ watch(
   },
 )
 
+/**
+ * 打开文章的代次。
+ *
+ * 取正文是异步的，用户在响应回来之前点了另一篇时，旧请求晚到的响应
+ * 会把新文章的正文覆盖掉——缓存让「不清空 content」成了常态，这个窗口更容易撞上。
+ * 每次 open 领一个号，回来时对不上就丢弃。
+ */
+let openSeq = 0
+
 async function open(target: Article | number): Promise<void> {
+  const seq = (openSeq += 1)
   let article = typeof target === 'number' ? feeds.articles.find((item) => item.id === target) : target
-  content.value = null
-  contentLoading.value = true
+  // 缓存优先：命中就直接渲染，不清空正文也不进骨架屏——否则每次重开同一篇都像首读
+  const cached = typeof target === 'number' ? contentCache.get(target) : contentCache.get(target.id)
+  content.value = cached
+  contentLoading.value = cached === null
 
   if (!article && typeof target === 'number') {
     try {
       const detail = await api.article(target)
+      if (seq !== openSeq) return
       article = detail
-      if (detail.content) {
+      if (detail.content && !content.value) {
         content.value = detail.content
+        if (detail.content.available) contentCache.set(detail.id, detail.content)
+        contentLoading.value = false
       }
     } catch (exc) {
+      if (seq !== openSeq) return
       if (exc instanceof ApiError && exc.status === 401) return
       contentLoading.value = false
       return
     }
   }
 
+  if (seq !== openSeq) return
   if (!article) {
     contentLoading.value = false
     return
@@ -284,11 +302,16 @@ async function open(target: Article | number): Promise<void> {
   applyArticle(article, content.value)
   if (ui.isMobile) ui.mobileReading = true
 
-  await feeds.markRead(article, true)
+  // 已读标记与正文没有数据依赖，不必串行等待；失败也不该拦住阅读
+  void feeds.markRead(article, true).catch(() => undefined)
 
   try {
     if (!content.value) {
-      content.value = await api.articleContent(article.id)
+      const fetched = await api.articleContent(article.id)
+      // 晚到的响应不能盖掉用户已经切过去的那篇
+      if (seq !== openSeq) return
+      content.value = fetched
+      if (fetched?.available) contentCache.set(article.id, fetched)
     }
     if (
       settings.autoFetchFullText &&
@@ -298,6 +321,7 @@ async function open(target: Article | number): Promise<void> {
       void handleFetchFullContent(true)
     }
   } catch (exc) {
+    if (seq !== openSeq) return
     if (exc instanceof ApiError && exc.status === 401) return
     const reason = exc instanceof ApiError ? exc.message : '网络错误'
     // 不要把这个错误拼成 HTML 塞进 content.html：ArticleReader 用 v-html 渲染
@@ -534,6 +558,7 @@ async function handleFetchFullContent(silent: boolean = false): Promise<void> {
   try {
     const prevTextLen = (content.value?.text || stripTags(content.value?.html)).length
     const updated = await api.fetchArticleFullContent(currentId)
+    if (updated.available) contentCache.set(currentId, updated)
     if (openArticle.value?.id === currentId) {
       content.value = updated
       if (updated.error) {

@@ -19,6 +19,8 @@ import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 
 import { api, ApiError, type Article, type Subscription } from '@/api'
+import { hoverReset } from '@/utils/hoverPrefetch'
+import { cancelPrefetch, scheduleIdlePrefetch } from '@/utils/prefetch'
 import { useSessionStore } from '@/stores/session'
 
 export const FILTERS = ['unread', 'all', 'favorite', 'read_later'] as const
@@ -118,6 +120,15 @@ export const useFeedStore = defineStore('feed', () => {
     }
   }
 
+  /**
+   * 列表就位后顺手把最上面几条的正文搬进缓存。
+   *
+   * 只用 `local_only`：滚动列表不代表用户想读哪一篇，这里不能替他发起外站抓取。
+   */
+  function prefetch(ids: (number | null | undefined)[]): void {
+    scheduleIdlePrefetch(ids.filter((id): id is number => typeof id === 'number'))
+  }
+
   async function loadArticles(): Promise<void> {
     loading.value = true
     error.value = ''
@@ -135,6 +146,7 @@ export const useFeedStore = defineStore('feed', () => {
       articles.value = merge(articles.value, page.articles)
       nextCursor.value = page.next_cursor
       hasMore.value = page.has_more
+      prefetch(articles.value.map((item) => item.id))
     } catch (exc) {
       if (exc instanceof ApiError && exc.status === 401) {
         session.invalidate()
@@ -162,6 +174,8 @@ export const useFeedStore = defineStore('feed', () => {
       articles.value = appendPage(articles.value, page.articles)
       nextCursor.value = page.next_cursor
       hasMore.value = page.has_more
+      // 往后翻时用户正在往下走，预热这一页刚进来的几条
+      prefetch(page.articles.map((item) => item.id))
     } catch (exc) {
       error.value = exc instanceof ApiError ? exc.message : '加载失败'
     } finally {
@@ -230,6 +244,9 @@ export const useFeedStore = defineStore('feed', () => {
       articles.value = []
       nextCursor.value = null
       hasMore.value = false
+      // 旧视图的预取还没跑完就别写了，否则新视图第一屏会命中上一个视图的正文
+      cancelPrefetch()
+      hoverReset()
     }
     await loadArticles()
   }

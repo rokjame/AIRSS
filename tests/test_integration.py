@@ -422,3 +422,58 @@ async def test_article_full_content_endpoints(
     force_res = await client.get(f"/api/articles/{article_id}/content?force=true")
     assert force_res.status_code == 200
     assert force_res.json()["source"] == "fetch"
+
+
+@pytest.mark.asyncio
+async def test_content_local_only_never_fetches_the_web(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """local_only 只读库内正文：预取靠它才敢在后台批量取，不能替用户抓外站。"""
+    from tests.test_content import PAGE
+
+    calls: list[str] = []
+
+    async def counting_fetch(url: str, **kwargs: object) -> FetchResult:
+        calls.append(url)
+        return FetchResult(
+            body=PAGE.encode("utf-8"),
+            content_type="text/html",
+            final_url=url,
+            status=200,
+        )
+
+    monkeypatch.setattr(preview_mod, "fetch", serving())
+    monkeypatch.setattr(refresh_mod, "fetch", serving())
+    monkeypatch.setattr("airss.feed.content.fetch", counting_fetch)
+
+    await register(client, "prefetch@example.com")
+    created = await add_feed(client, "https://example.com/feed")
+    await client.post(f"/api/feeds/{int(created['feed_id'])}/refresh")
+    article_id = int((await articles(client))[0]["id"])
+
+    # 库里还没有这篇的正文行，local_only 必须直接返回空，且不落失败记录
+    rows_before = db_of(client).write_conn.execute(
+        "SELECT COUNT(*) AS n FROM article_contents WHERE article_id = ?", (article_id,)
+    ).fetchone()["n"]
+
+    res = await client.get(f"/api/articles/{article_id}/content?local_only=true")
+    assert res.status_code == 200
+    assert res.json()["available"] is False
+    assert calls == [], f"local_only 不该发请求，却抓了 {calls}"
+
+    rows_after = db_of(client).write_conn.execute(
+        "SELECT COUNT(*) AS n FROM article_contents WHERE article_id = ?", (article_id,)
+    ).fetchone()["n"]
+    assert rows_after == rows_before, "local_only 未抓取，不该写入失败记录"
+
+    # 库里已有正文时，local_only 直接读出来，同样不该再发请求
+    calls.clear()
+    filled = await client.get(f"/api/articles/{article_id}/content?force=true")
+    assert filled.status_code == 200
+    assert len(calls) == 1, "force=true 应当抓一次并落库"
+
+    calls.clear()
+    cached = await client.get(f"/api/articles/{article_id}/content?local_only=true")
+    assert cached.status_code == 200
+    assert cached.json()["available"] is True
+    assert calls == [], "库内已有正文时 local_only 不该发请求"
