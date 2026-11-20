@@ -497,24 +497,30 @@ describe('ReadingView 列表头部刷新按钮与AI按钮移除', () => {
       },
     })
 
+    // 简繁转换已收进「更多」菜单：先展开再取按钮
+    await wrapper.get('[data-testid="action-more"]').trigger('click')
     const toggleBtn = wrapper.find('[data-testid="action-chinese-toggle"]')
     expect(toggleBtn.exists()).toBe(true)
-    expect(toggleBtn.text().trim()).toBe('简/繁')
+    expect(toggleBtn.text()).toContain('简/繁')
 
     // 点击 1 次转为繁体
     await toggleBtn.trigger('click')
     expect(settings.chineseVariant).toBe('traditional')
-    expect(toggleBtn.text().trim()).toBe('繁')
+    // 点完菜单自动收起，重新展开读取最新状态
+    await wrapper.get('[data-testid="action-more"]').trigger('click')
+    expect(wrapper.get('[data-testid="action-chinese-toggle"]').text()).toContain('繁')
 
     // 点击 2 次转为简体
-    await toggleBtn.trigger('click')
+    await wrapper.get('[data-testid="action-chinese-toggle"]').trigger('click')
     expect(settings.chineseVariant).toBe('simplified')
-    expect(toggleBtn.text().trim()).toBe('简')
+    await wrapper.get('[data-testid="action-more"]').trigger('click')
+    expect(wrapper.get('[data-testid="action-chinese-toggle"]').text()).toContain('简')
 
     // 点击 3 次恢复原文
-    await toggleBtn.trigger('click')
+    await wrapper.get('[data-testid="action-chinese-toggle"]').trigger('click')
     expect(settings.chineseVariant).toBe('original')
-    expect(toggleBtn.text().trim()).toBe('简/繁')
+    await wrapper.get('[data-testid="action-more"]').trigger('click')
+    expect(wrapper.get('[data-testid="action-chinese-toggle"]').text()).toContain('简/繁')
   })
 
   it('ArticleToolbar 具备提取原网页全文按钮，支持触发提取与状态反馈', async () => {
@@ -533,6 +539,7 @@ describe('ReadingView 列表头部刷新按钮与AI按钮移除', () => {
       },
     })
 
+    await wrapper.get('[data-testid="action-more"]').trigger('click')
     const fetchBtn = wrapper.find('[data-testid="action-fetch-full"]')
     expect(fetchBtn.exists()).toBe(true)
     expect(fetchBtn.text()).toContain('提取全文')
@@ -556,9 +563,11 @@ describe('ReadingView 列表头部刷新按钮与AI按钮移除', () => {
       },
     })
 
+    await wrapper.get('[data-testid="action-more"]').trigger('click')
     const fetchBtn = wrapper.find('[data-testid="action-fetch-full"]')
     expect(fetchBtn.exists()).toBe(true)
-    expect(fetchBtn.text()).toContain('已提取全文')
+    expect(fetchBtn.text()).toContain('重新提取全文')
+    expect(fetchBtn.text()).toContain('已就绪')
   })
 
   it('ArticleToolbar 顶栏仅展示作者而不展示来源胶囊，无作者时优雅留空', async () => {
@@ -685,9 +694,10 @@ describe('ReadingView 列表头部刷新按钮与AI按钮移除', () => {
       },
     })
 
+    await wrapper.get('[data-testid="action-more"]').trigger('click')
     const fetchBtn = wrapper.find('[data-testid="action-fetch-full"]')
     expect(fetchBtn.exists()).toBe(true)
-    expect(fetchBtn.text()).not.toContain('已提取全文')
+    expect(fetchBtn.text()).not.toContain('已就绪')
     expect(fetchBtn.text()).toContain('提取全文')
   })
 })

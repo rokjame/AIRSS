@@ -115,6 +115,10 @@ const url = ref('')
 const category = ref('')
 const adding = ref(false)
 const addError = ref('')
+/** 加源被 SSRF 拦下时，直接给一个跳到开关的入口，别让用户自己翻设置 */
+const addBlockedByPolicy = computed(
+  () => addError.value.includes('允许订阅内网与自建源') || addError.value.includes('内网或保留地址'),
+)
 // 添加失败时的兜底：贴的可能是首页而不是源地址，去找找它背后有没有源
 const discovering = ref(false)
 const candidates = ref<DiscoveredFeed[]>([])
@@ -168,6 +172,12 @@ async function add(): Promise<void> {
   } finally {
     adding.value = false
   }
+}
+
+/** 跳到设置页的高级设置并高亮抓取开关（管理员才可用） */
+async function openPrivateToggle(): Promise<void> {
+  if (!session.isAdmin) return
+  await router.push({ name: 'settings', query: { tab: 'advanced' } })
 }
 
 async function runDiscovery(target: string): Promise<void> {
@@ -501,7 +511,22 @@ function failureLabel(feed: Feed): string {
                   <span>{{ adding ? '校验中…' : '即刻添加' }}</span>
                 </button>
               </form>
-              <p v-if="addError" class="text-xs text-rose-500 pt-0.5">{{ addError }}</p>
+              <p v-if="addError" class="text-xs text-rose-500 pt-0.5">
+                {{ addError }}
+              </p>
+              <div v-if="addBlockedByPolicy" class="pt-0.5 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  class="rounded-lg border border-[var(--primary-color)]/30 bg-[var(--primary-color)]/10 px-2.5 py-1 text-[11px] font-bold text-[var(--primary-color)] hover:bg-[var(--primary-color)]/15 active:scale-95 spring-transition cursor-pointer"
+                  data-testid="goto-private-toggle"
+                  @click="openPrivateToggle"
+                >
+                  去打开「允许订阅内网与自建源」
+                </button>
+                <span v-if="!session.isAdmin" class="text-[11px] text-[var(--text-muted)]">
+                  这一项只有管理员能改
+                </span>
+              </div>
 
               <!-- 添加失败后的兜底：贴的可能是首页，把背后找到的源列出来让用户挑 -->
               <div v-if="discovering || candidates.length > 0" class="pt-2 space-y-2">

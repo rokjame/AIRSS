@@ -113,9 +113,10 @@ describe('useSettingsStore', () => {
 
   it('描边与墨晕写成两个独立变量，与脚本的输出格式逐字一致', () => {
     const settings = useSettingsStore()
-    // 脚本在 Blink 内核上的默认：0.015px 描边 + 0.75px 墨晕 + #7C7C7CDD
+    // 描边 0.015px 是脚本在 Blink 上的默认；墨晕默认关闭，见
+    // READING_SHADOW_BLUR_DEFAULT 的说明（0.75px 在分数 DPR 下会糊出灰边）
     expect(settings.readingStroke).toBe(0.015)
-    expect(settings.readingShadowBlur).toBe(0.75)
+    expect(settings.readingShadowBlur).toBe(0)
     expect(settings.readingShadowAlpha).toBeCloseTo(0xdd / 0xff, 6)
 
     settings.readingStroke = 0.3
@@ -205,7 +206,8 @@ describe('useSettingsStore', () => {
 
     const settings = useSettingsStore()
     expect(settings.readingStroke).toBe(0.015)
-    expect(settings.readingShadowBlur).toBe(0.75)
+    // 第 7 代起墨晕默认关闭，从没动过的人不该被留在 0.75px 的灰边里
+    expect(settings.readingShadowBlur).toBe(0)
     expect(settings.readingShadowAlpha).toBeCloseTo(0xdd / 0xff, 6)
   })
 
@@ -221,7 +223,8 @@ describe('useSettingsStore', () => {
     const settings = useSettingsStore()
     expect(settings.fontSize).toBe(18)
     expect(settings.readingStroke).toBe(0.015)
-    expect(settings.readingShadowBlur).toBe(0.75)
+    // 0.015/0.75/0.867 是第 5、6 代的默认三件套，识别为「从没动过」后归零
+    expect(settings.readingShadowBlur).toBe(0)
     expect(settings.readingShadowAlpha).toBeCloseTo(0xdd / 0xff, 6)
   })
 
@@ -267,10 +270,10 @@ describe('useSettingsStore', () => {
     expect(useSettingsStore().readingStroke).toBe(0.015)
   })
 
-  it('第 6 代的设置不会再被缩放', () => {
+  it('第 7 代的设置不会再被缩放', () => {
     localStorage.setItem(
       'airss.settings.v1',
-      JSON.stringify({ readingStroke: 0.06, renderScale: 6 }),
+      JSON.stringify({ readingStroke: 0.06, renderScale: 7 }),
     )
     setActivePinia(createPinia())
 

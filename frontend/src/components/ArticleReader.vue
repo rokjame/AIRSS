@@ -411,7 +411,9 @@ function onContentClick(event: MouseEvent): void {
   font-weight: 700;
   line-height: 1.35;
   color: var(--text-primary);
-  text-wrap: balance;
+  /* 与小节标题同理不用 balance：中文标题没有空格，balance 会把能排满的行
+     也提前截断，两三行都只剩一半宽。pretty 只处理末行孤字。 */
+  text-wrap: pretty;
 }
 
 .reading-body :deep(h2) {

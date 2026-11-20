@@ -66,8 +66,40 @@ export const READING_SHADOW_ALPHA_MAX = 1.0
 
 /** 脚本在 Blink 内核（Chrome / Edge）上的默认描边宽度。 */
 export const READING_STROKE_DEFAULT = 0.015
-/** 脚本在 Blink 内核上的默认墨晕半径。 */
-export const READING_SHADOW_BLUR_DEFAULT = 0.75
+
+/**
+ * 墨晕半径默认值：关闭。
+ *
+ * 脚本 `fontShadow` 在 Blink 上的默认是 0.75px，我们照抄过一版，实测在
+ * 110% / 125% 这类分数缩放下会整片发灰，被当成「重影」报了两次。
+ *
+ * 原因是 Chrome 对 `text-shadow` 的模糊半径按**设备像素**量化：
+ *   半径 × dpr < 约 0.8 设备像素时根本不模糊，只是把笔画原样加粗一点；
+ *   一旦跨过这个门槛就变成真正的高斯模糊，向四周渗出灰雾。
+ * 0.75 CSS px 在 dpr 1.0 时是 0.75（勉强没跨），在 110% 缩放下是 0.825
+ * （正好跨过），所以同一套设置只有在 110% 下才明显变脏 —— 这不是设备问题。
+ *
+ * 实测（正文首段，`ink` 是墨量、`ring` 是笔画外的中间调灰雾，单位 %）：
+ *   dpr    关墨晕          0.75px/87%        灰雾增量
+ *   1.0    14.56 / 5.45    15.98 / 6.23      +0.78
+ *   1.1    14.21 / 5.17    15.70 / 9.03      +3.86
+ *   1.25   12.85 / 4.48    14.27 / 8.85      +4.38
+ *   1.5    16.11 / 4.97    17.61 / 7.91      +2.94
+ *   2.0    14.81 / 3.84    15.91 / 8.52      +4.68
+ * 也就是说 0.75px 换来的 1.5 个点墨量，代价是 3~4 个点的灰雾，除了 dpr 1.0
+ * 之外全是亏的。而把所有能落在阈值以下的半径（≤0.6px）实测一遍，灰雾与墨量
+ * 都和无墨晕一模一样 —— **小半径没有「安全区间」，它只是完全不生效**。
+ * 因此默认只能关掉；想要墨晕的人自己去滑杆上开，预览会如实显示代价。
+ */
+export const READING_SHADOW_BLUR_DEFAULT = 0
+
+/**
+ * 第 5、6 代的默认墨晕半径（脚本原值）。
+ *
+ * 只用于迁移识别：存量里等于这个数的「默认三件套」视为从没动过，落到第 7 代
+ * 的关闭默认；用户自己调到别的值则原样保留。
+ */
+const LEGACY_SHADOW_BLUR_DEFAULT = 0.75
 
 /**
  * 脚本默认墨晕色 `#7C7C7CDD` 的 RGB 与 alpha。
@@ -130,6 +162,8 @@ export function shadowColor(alpha: number): string {
  *   5. 全部回到脚本原样：`-webkit-text-stroke` + `text-shadow: 0 0 Npx
  *      rgba(124,124,124,a)`，阴影上限 4，描边上限 1。
  *   6. 第 1~5 代的描边读数全部作废，一律回到脚本默认 0.015px。
+ *   7. 墨晕默认关闭：脚本原值 0.75px 在分数 DPR 下会糊出灰边（见
+ *      `READING_SHADOW_BLUR_DEFAULT` 的实测表），存量里等于 0.75 的一律归零。
  *
  * 第 6 代为什么要把描边清零：前面五代的描边值都来自我们自己造的刻度（第 1 代
  * 纯黑阴影、第 4 代 8 向硬阴影的「等效当量」），没有一个是脚本的真实输出。
@@ -138,14 +172,16 @@ export function shadowColor(alpha: number): string {
  * 脚本里没人会把滑杆拉到那儿。把它当成我们的旧刻度清掉，用户看到的才是脚本
  * 的效果。
  *
- * 墨晕半径与浓度是脚本自己的单位（0~4px、0~1），能 1:1 保留，不重置。
+ * 墨晕半径与浓度是脚本自己的单位（0~4px、0~1），能 1:1 保留，不重置 ——
+ * 例外是第 7 代：0.75 这个脚本默认值本身就会在分数 DPR 上糊出灰边，迁移时
+ * 归零（见 `migrateLegacyRender` 末段）。
  * 各代默认三件套说明用户从没动过，直接换成当前默认。
  */
 /** 纯黑阴影时代（第 1 代）的浓度上限 */
 const BLACK_ALPHA_MAX = 0.4
 /** currentColor 阴影第一版（第 2 代）的浓度上限 */
 const CONTRAST_ALPHA_MAX = 0.6
-const RENDER_SCALE_VERSION = 6
+const RENDER_SCALE_VERSION = 7
 
 /** 把存量设置钳进当前可调区间：滑杆上限收窄后，旧值可能比上限还大。 */
 function clampRender(stroke: number, blur: number, alpha: number) {
@@ -177,16 +213,22 @@ function migrateLegacyRender(initial: ReaderSettings) {
   // 的刻度换算 —— 那会把 0.867 当成 0.4 量程的读数，算成 2.17 再钳到满格。
   const currentDefaults = () =>
     isDefault(READING_STROKE_DEFAULT, READING_SHADOW_BLUR_DEFAULT, READING_SHADOW_ALPHA_DEFAULT)
+  // 第 5、6 代的默认三件套都带 0.75 的墨晕，而第 7 代的默认是关闭，所以
+  // 「默认」要对两个口径都认，否则从没动过的存量会被当成自定义保留下来。
+  const legacyDefaults = () =>
+    isDefault(READING_STROKE_DEFAULT, LEGACY_SHADOW_BLUR_DEFAULT, READING_SHADOW_ALPHA_DEFAULT)
   const untouched =
     version >= 5
-      ? currentDefaults()
+      ? currentDefaults() || legacyDefaults()
       : version === 4
         ? isDefault(0.3, 0.75, 0.87)
         : version === 3
           ? isDefault(0.015, 0.75, 0.87)
           : version === 2
             ? isDefault(0.015, 0.75, 0.3)
-            : isDefault(0.1, 0, 0) || currentDefaults()
+            : // 第 0/1 代：0.1/0/0 是那代的默认；0.015/0.75/0.867（第 5、6 代的
+              // 默认三件套）也要认，否则会被当成 0.40 量程的读数换算成 2.17 再钳满
+              isDefault(0.1, 0, 0) || currentDefaults() || legacyDefaults()
   if (untouched) {
     return {
       stroke: READING_STROKE_DEFAULT,
@@ -206,7 +248,13 @@ function migrateLegacyRender(initial: ReaderSettings) {
   // 第 6 代之前的描边读数都不是脚本的量：全部作废，落脚本默认 0.015px。
   // 脚本的默认描边在 Blink 上会被取整成 0（等于没开），而存量里的 0.34 / 0.365
   // 会真的画出一圈灰边 —— 那是我们自造刻度的产物，跟脚本的效果不是一件事。
-  return clampRender(READING_STROKE_DEFAULT, initial.readingShadowBlur || 0, alpha)
+  //
+  // 第 7 代再把墨晕半径归零：0.75px 在 110% / 125% 这类分数缩放下会整片发灰，
+  // 是用户反复报「重影」的唯一来源。用户自己调到别的半径，说明他知道自己要
+  // 什么，原样保留。
+  const blur =
+    initial.readingShadowBlur === LEGACY_SHADOW_BLUR_DEFAULT ? READING_SHADOW_BLUR_DEFAULT : initial.readingShadowBlur || 0
+  return clampRender(READING_STROKE_DEFAULT, blur, alpha)
 }
 /**
  * 正文显示方式。
@@ -428,7 +476,7 @@ export const useSettingsStore = defineStore('settings', () => {
       readingShadowAlpha.value = 0
       readingSmoothing.value = 'auto'
     } else if (name === 'crisp') {
-      // 脚本默认档：Blink 内核的 0.015 / 0.75 / 0.867
+      // 脚本默认档：0.015 描边 + 0.867 浓度，但不加墨晕（见默认值说明）
       readingStroke.value = READING_STROKE_DEFAULT
       readingShadowBlur.value = READING_SHADOW_BLUR_DEFAULT
       readingShadowAlpha.value = READING_SHADOW_ALPHA_DEFAULT
@@ -440,9 +488,9 @@ export const useSettingsStore = defineStore('settings', () => {
       readingShadowAlpha.value = 0.867
       readingSmoothing.value = 'subpixel'
     } else if (name === 'bold') {
-      // 描边加到 0.05（脚本在非 Blink 内核上的默认值），墨晕明显
+      // 描边加到 0.05（脚本在非 Blink 内核上的默认值），墨晕取 0.75
       readingStroke.value = 0.05
-      readingShadowBlur.value = 1.2
+      readingShadowBlur.value = LEGACY_SHADOW_BLUR_DEFAULT
       readingShadowAlpha.value = 0.867
       readingSmoothing.value = 'subpixel'
     }

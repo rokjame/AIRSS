@@ -36,6 +36,7 @@ from airss.ai.crypto import KEY_FILENAME, SecretBox
 from airss.config import Config, ConfigError, load_config
 from airss.feed.scheduler import Scheduler
 from airss.feed import media
+from airss.feed import ssrf
 from airss.feed import webpage
 from airss.job import store as job_store
 from airss.lifecycle import Lifecycle
@@ -131,6 +132,13 @@ def create_app(config: Config | None = None) -> FastAPI:
             interrupted = await job_store.mark_interrupted(db, now=app.state.clock.now())
             if interrupted:
                 log.warning("有 %d 个后台任务因重启被中断", interrupted)
+
+            # 抓取策略要先就绪：调度器第一次刷新就要按它判断能不能连内网
+            allow_private = await ssrf.load_policy(db)
+            log.info(
+                "抓取策略：%s",
+                "允许内网与自建源" if allow_private else "仅公网标准端口",
+            )
 
             # 调度器在最后启动：迁移完成、密钥就绪之后才开始碰数据
             pipeline = Pipeline(db, app.state.secret_box, clock=app.state.clock)

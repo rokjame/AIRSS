@@ -89,6 +89,41 @@ def _flag(name: str, default: str = "0") -> bool:
     return os.environ.get(name, default).strip().lower() in {"1", "true", "yes", "on"}
 
 
+# 设置页里的开关。模块级缓存：check_url 是同步函数，被抓取热路径频繁调用，
+# 不能每次都去查库；由启动流程与设置写入处调 load_policy / set_allow_private 更新。
+_runtime_allow_private: bool | None = None
+
+
+def set_allow_private(value: bool | None) -> None:
+    """写入运行时开关。`None` 表示回到「只看环境变量」。"""
+    global _runtime_allow_private
+    _runtime_allow_private = value
+
+
+async def load_policy(db: object) -> bool:
+    """从 settings 表读出开关，返回最终生效值。
+
+    环境变量是硬开关：设了 `AIRSS_ALLOW_PRIVATE_NETWORKS=1` 就用它，
+    不受设置页影响——运维明确写在 compose 里的意图不该被界面覆盖。
+    """
+    from airss.store import settings_schema
+
+    try:
+        stored = bool(
+            await settings_schema.read_one(db, settings_schema.ALLOW_PRIVATE_NETWORKS.key)  # type: ignore[arg-type]
+        )
+    except Exception:  # noqa: BLE001 - 读不到就按关闭处理，不能因此让抓取全挂
+        stored = False
+    set_allow_private(stored)
+    return _allow_private()
+
+
+def _allow_private() -> bool:
+    if _flag("AIRSS_ALLOW_PRIVATE_NETWORKS"):
+        return True
+    return _runtime_allow_private is True
+
+
 def check_url(url: str, *, resolver: object = None) -> Target:
     """校验 URL 是否允许抓取。不允许时抛 SSRFError。"""
     parts = urlsplit(url)
@@ -104,14 +139,18 @@ def check_url(url: str, *, resolver: object = None) -> Target:
     if parts.username or parts.password:
         raise SSRFError("URL 不允许包含用户名或密码")
 
-    allow_private = _flag("AIRSS_ALLOW_PRIVATE_NETWORKS")
+    allow_private = _allow_private()
 
     port = parts.port or (443 if parts.scheme == "https" else 80)
     # 端口白名单防的是「扫内网某台机器的 22/6379/11211」。既然已经允许
-    # 访问内网，再卡端口就只是挡住自建服务（:3000、:5000、:8000 之类），
+    # 访问内网，再卡端口就只是挡住自建服务（:1200、:3000、:8000 之类），
     # 所以这种情况下让它失效；否则自建 RSS 服务永远订阅不上。
     if not allow_private and port not in ALLOWED_PORTS:
-        raise SSRFError(f"不允许访问端口 {port}，只允许 80、443、8080、8443")
+        raise SSRFError(
+            f"不允许访问端口 {port}，默认只放行 80、443、8080、8443。"
+            "如果这是自建服务（RSSHub、Miniflux 之类），"
+            "请让管理员在「设置 → 高级设置 → 允许订阅内网与自建源」里打开开关。"
+        )
 
     is_literal_ip = False
     try:
@@ -130,7 +169,10 @@ def check_url(url: str, *, resolver: object = None) -> Target:
         if allow_fake_ip and not is_literal_ip and _is_fake_ip(address):
             continue
         if _is_blocked(address):
-            raise SSRFError(f"目标地址 {host} 指向内网或保留地址，已被拒绝")
+            raise SSRFError(
+                f"目标地址 {host} 指向内网或保留地址，已被拒绝。"
+                "如果这是你自建的源，请在「设置 → 高级设置 → 允许订阅内网与自建源」里打开开关。"
+            )
 
     return Target(url=url, host=host, port=port, resolved_ips=tuple(ips))
 

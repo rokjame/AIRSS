@@ -27,7 +27,7 @@ import httpx
 from airss.feed.fetch import fetch
 from airss.feed.model import FeedFormatError, ParsedFeed
 from airss.feed.source import TYPE_RSS, ParseRequest, build_source
-from airss.feed.urls import URLError, normalize_url
+from airss.feed.urls import URLError, fetchable_url, normalize_url
 
 log = logging.getLogger(__name__)
 
@@ -94,7 +94,7 @@ async def discover(
     if not text:
         return []
     try:
-        normalized = normalize_url(text)
+        target = fetchable_url(text)
     except URLError:
         return []
 
@@ -103,7 +103,7 @@ async def discover(
         client = httpx.AsyncClient(follow_redirects=False)
 
     try:
-        return await _discover(client, text, normalized, resolver)
+        return await _discover(client, target, resolver)
     finally:
         if own_client:
             await client.aclose()
@@ -111,30 +111,34 @@ async def discover(
 
 async def _discover(
     client: httpx.AsyncClient,
-    raw: str,
-    normalized: str,
+    target: str,
     resolver: object,
 ) -> list[Candidate]:
     found: list[Candidate] = []
     seen: set[str] = set()
 
     def _add(candidate: Candidate) -> None:
-        if candidate.url in seen:
+        # 按规范化形式去重，但对外保留原始协议（见 `_candidate`）。
+        try:
+            key = normalize_url(candidate.url)
+        except URLError:
+            key = candidate.url
+        if key in seen:
             return
-        seen.add(candidate.url)
+        seen.add(key)
         found.append(candidate)
 
     # 第一步：地址本身就是源
-    direct, page_html, page_url = await _probe(client, normalized, resolver)
+    direct, page_html, page_url = await _probe(client, target, resolver)
     if direct is not None:
-        _add(_candidate(normalized, direct, "direct"))
+        _add(_candidate(target, direct, "direct"))
         return found
 
     if page_html is None:
         return found
 
     # 第二步：页面里声明的源地址
-    base = page_url or normalized
+    base = page_url or target
     declared = _links_in_html(page_html, base)
     results = await _probe_many(client, declared, resolver)
     for url, parsed in results:
@@ -151,15 +155,19 @@ async def _discover(
 
 
 def _candidate(url: str, parsed: ParsedFeed, via: str) -> Candidate:
-    # 规范化的对象是"源地址本身"，不是页面里声明的站点主页；
-    # parsed.link 是站点主页，用它会把所有源都归到同一个 URL 上。
+    """把探测命中的地址包装成候选。
+
+    返回的 `url` 保留原协议：用户点「订阅」后这个地址会被原样提交给添加
+    接口，改成 https 会让自建的 HTTP 源在下一步又失败一次。去重仍然按
+    规范化后的形式做（见 `_discover` 里的 `seen`）。
+    """
     try:
-        normalized = normalize_url(url)
+        target = fetchable_url(url)
     except URLError:
-        normalized = url
+        target = url
     return Candidate(
-        url=normalized,
-        title=parsed.title or normalized,
+        url=target,
+        title=parsed.title or target,
         entry_count=len(parsed.entries),
         via=via,
     )

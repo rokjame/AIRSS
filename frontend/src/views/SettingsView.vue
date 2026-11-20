@@ -252,9 +252,9 @@ const fontSmoothingOptions: { label: string; value: FontSmoothingOption }[] = [
 
 const renderPresets = [
   { id: 'clean', name: '标准原生', desc: '无描边 · 无墨晕 · 系统原生平滑' },
-  { id: 'crisp', name: '脚本默认', desc: '0.015px 描边 · 0.75px 墨晕' },
+  { id: 'crisp', name: '脚本默认', desc: '0.015px 描边 · 无墨晕' },
   { id: 'paper', name: '纸墨质感', desc: '0.03px 描边 · 0.55px 墨晕' },
-  { id: 'bold', name: '清晰加重', desc: '0.05px 描边 · 1.2px 墨晕' },
+  { id: 'bold', name: '清晰加重', desc: '0.05px 描边 · 0.75px 墨晕' },
 ] as const
 
 const chineseVariantOptions = [
@@ -802,6 +802,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   search: '检索与聚合',
   storage: '存储',
   integration: '外部集成',
+  security: '抓取与安全',
 }
 
 const advancedGroups = computed(() => {
@@ -1297,9 +1298,9 @@ onMounted(() => {
                     class="flex flex-col items-start p-2.5 rounded-xl border text-left transition-all duration-150 cursor-pointer"
                     :class="
                       (preset.id === 'clean' && settings.readingStroke === 0 && settings.readingShadowBlur === 0) ||
-                      (preset.id === 'crisp' && settings.readingStroke === 0.015 && settings.readingShadowBlur === 0.75) ||
+                      (preset.id === 'crisp' && settings.readingStroke === 0.015 && settings.readingShadowBlur === 0) ||
                       (preset.id === 'paper' && settings.readingStroke === 0.03 && settings.readingShadowBlur === 0.55) ||
-                      (preset.id === 'bold' && settings.readingStroke === 0.05 && settings.readingShadowBlur === 1.2)
+                      (preset.id === 'bold' && settings.readingStroke === 0.05 && settings.readingShadowBlur === 0.75)
                         ? 'border-[var(--primary-color)] bg-[var(--primary-color)]/8 ring-1 ring-[var(--primary-color)] shadow-2xs font-bold'
                         : 'border-[var(--border-subtle)] bg-[var(--bg-surface-sunken)] hover:border-slate-300 dark:hover:border-slate-700'
                     "

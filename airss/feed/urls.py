@@ -5,7 +5,7 @@
 两个不同的源，把路径"清理"掉会把它们错误合并。
 
 因此这里只做这几件事：
-- 协议小写，http 统一升级为 https（同主机下视为同一源）
+- 协议小写，http 统一升级为 https（同主机下视为同一源；字面量 IP 除外）
 - 主机小写，去默认端口，去末尾点（`example.com.` 是同一个域名）
 - 路径去末尾斜杠（根路径保留 `/`）
 - 去片段
@@ -62,53 +62,15 @@ class URLError(ValueError):
 
 
 def normalize_url(raw: str) -> str:
-    """返回用于唯一性判定的规范形式。输入非法时抛 URLError。"""
-    text = (raw or "").strip()
-    if not text:
-        raise URLError("URL 不能为空")
-    if not _SCHEME_RE.match(text):
-        bare = _BARE_SCHEME_RE.match(text)
-        if bare:
-            scheme = bare.group(0)[:-1].lower()
-            raise URLError(f"不支持的协议：{scheme}，只接受 http 与 https")
-        # 用户粘贴 `example.com/feed` 是常见情况，补上 https 而不是报错
-        text = "https://" + text
+    """返回用于唯一性判定的规范形式。输入非法时抛 URLError。
 
-    parts = urlsplit(text)
-    scheme = parts.scheme.lower()
-    if scheme not in {"http", "https"}:
-        raise URLError(f"不支持的协议：{scheme}，只接受 http 与 https")
+    注意：这个形式**不能**直接拿去抓取——它把 http 改成了 https。真正发请求
+    请用 `fetchable_url`，否则自建的纯 HTTP 源永远连不上。
+    """
+    _scheme, host, port, path, query = _split(raw)
     # 统一按 https 处理：同一主机同一路径的 http 与 https 视为同一源，
     # 否则用户从两个来源各加一次会得到两个重复源。
-    scheme = "https"
-
-    try:
-        host = (parts.hostname or "").lower().rstrip(".")
-        port = parts.port
-    except ValueError as exc:
-        raise URLError(f"URL 主机或端口不合法：{exc}") from None
-    if not host:
-        raise URLError("URL 缺少主机名")
-
-    is_ipv6 = ":" in host
-    # 已统一为 https，443 是默认端口，写不写都一样
-    keep_port = port is not None and port != 443
-    if is_ipv6:
-        netloc = f"[{host}]" + (f":{port}" if keep_port else "")
-    elif keep_port:
-        netloc = f"{host}:{port}"
-    else:
-        netloc = host
-
-    path = parts.path or "/"
-    if len(path) > 1:
-        path = path.rstrip("/")
-        if not path:
-            path = "/"
-
-    query = _normalize_query(parts.query)
-
-    return urlunsplit((scheme, netloc, path, query, ""))
+    return urlunsplit(("https", _netloc(host, port, 443), path, query, ""))
 
 
 def _normalize_query(query: str) -> str:
@@ -125,6 +87,63 @@ def _normalize_query(query: str) -> str:
     # 代价是会丢失参数原始顺序，对订阅源 URL 而言没有语义影响。
     kept.sort()
     return urlencode(kept)
+
+
+def _split(raw: str) -> tuple[str, str, int | None, str, str]:
+    """校验并拆出 (scheme, host, port, path, query)，两个函数共用。"""
+    text = (raw or "").strip()
+    if not text:
+        raise URLError("URL 不能为空")
+    if not _SCHEME_RE.match(text):
+        bare = _BARE_SCHEME_RE.match(text)
+        if bare:
+            scheme = bare.group(0)[:-1].lower()
+            raise URLError(f"不支持的协议：{scheme}，只接受 http 与 https")
+        # 用户粘贴 `example.com/feed` 是常见情况，补上 https 而不是报错
+        text = "https://" + text
+
+    parts = urlsplit(text)
+    scheme = parts.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise URLError(f"不支持的协议：{scheme}，只接受 http 与 https")
+
+    try:
+        host = (parts.hostname or "").lower().rstrip(".")
+        port = parts.port
+    except ValueError as exc:
+        raise URLError(f"URL 主机或端口不合法：{exc}") from None
+    if not host:
+        raise URLError("URL 缺少主机名")
+
+    path = parts.path or "/"
+    if len(path) > 1:
+        path = path.rstrip("/")
+        if not path:
+            path = "/"
+
+    return scheme, host, port, path, _normalize_query(parts.query)
+
+
+def _netloc(host: str, port: int | None, default_port: int) -> str:
+    keep = port is not None and port != default_port
+    if ":" in host:  # IPv6
+        return f"[{host}]" + (f":{port}" if keep else "")
+    return f"{host}:{port}" if keep else host
+
+
+def fetchable_url(raw: str) -> str:
+    """返回可以直接拿去请求的地址：保留用户填的协议。
+
+    `normalize_url` 会把 http 一律改写成 https 用于去重，但自建的 RSSHub /
+    Miniflux 通常只监听 http，拿改写后的地址去抓必然连不上——用户看到的
+    就是「无法建立连接」，而同一地址在别的阅读器里完全正常。
+
+    所以抓取路径必须用这个函数：协议不动，只做主机小写、去默认端口、
+    路径去尾斜杠、清跟踪参数这些不影响可达性的整理。
+    """
+    scheme, host, port, path, query = _split(raw)
+    netloc = _netloc(host, port, DEFAULT_PORTS[scheme])
+    return urlunsplit((scheme, netloc, path, query, ""))
 
 
 def domain_of(url: str) -> str | None:

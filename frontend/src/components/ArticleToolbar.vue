@@ -3,7 +3,7 @@
  * 现代亚克力沉浸式文章顶部工具栏：
  * 包含 AI 智能摘要、双语翻译、离线语音朗读、上下文助手与知识库联动。
  */
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   FileTextOutlined,
   TranslationOutlined,
@@ -25,6 +25,7 @@ import {
   GlobalOutlined,
   ReadOutlined,
   StopOutlined,
+  EllipsisOutlined,
 } from '@ant-design/icons-vue'
 import { message, Popover as APopover, Tooltip as ATooltip } from 'ant-design-vue'
 
@@ -78,6 +79,30 @@ const chineseVariantLabel = computed(() => {
   if (settings.chineseVariant === 'traditional') return '繁'
   return '简/繁'
 })
+
+/**
+ * 「更多」菜单的开合。
+ *
+ * 正文列是用户拖出来的，最窄只有 420px；十五个操作按钮即便全用图标也放不下。
+ * 把提取全文、视图切换、简繁、朗读、知识库、原文、隐藏、AI 伴读收进菜单，
+ * 首行只留每天都会点的那几个，这样任何宽度都是一行，也不会出现作者名
+ * 独占一行、右边大片空白的情况。
+ */
+const moreOpen = ref(false)
+const moreEl = ref<HTMLElement | null>(null)
+
+function closeMore(): void {
+  moreOpen.value = false
+}
+
+function onDocumentPointerDown(event: PointerEvent): void {
+  if (!moreOpen.value) return
+  const el = moreEl.value
+  if (el && !el.contains(event.target as Node)) closeMore()
+}
+
+onMounted(() => document.addEventListener('pointerdown', onDocumentPointerDown))
+onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocumentPointerDown))
 
 const isFullFetched = computed(
   () => props.content?.source === 'fetch' && !props.content?.error && Boolean(props.content?.html),
@@ -337,11 +362,11 @@ onBeforeUnmount(() => {
   <div class="@container border-b border-[var(--border-subtle)] bg-[var(--bg-surface-raised)]">
     <!--
       沉浸式阅读器顶栏。
-      正文列宽度是用户拖出来的，420px 宽的列里十几个图标按钮一行放不下。
-      固定 h-14 会把最后一个按钮裁掉，所以改成 min-h-14 + 允许换行：窄列时
-      自动落成两行，一个按钮都不会丢。
+      正文列宽度是用户拖出来的，420px 宽的列里十几个按钮一行放不下。
+      低频操作已经收进右侧「更多」菜单，首行固定为一行：左边作者名（会截断），
+      右边 8 个常驻按钮 + 更多。容器够宽（@5xl）才把文字标签展开。
     -->
-    <div class="flex min-h-14 flex-wrap items-center justify-between gap-x-2 gap-y-1 px-3 py-1.5 sm:px-4">
+    <div class="flex min-h-12 items-center justify-between gap-x-2 px-3 py-1 sm:px-4">
       <!-- 左侧：返回按钮 (移动端) 或 作者信息 (桌面端) -->
       <div class="flex items-center gap-2 min-w-0">
         <a-tooltip title="返回列表">
@@ -426,11 +451,11 @@ onBeforeUnmount(() => {
 
       <!--
         右侧：操作按钮组。
-        用容器查询决定是否显示文字标签——正文列宽度是用户拖出来的，和视口宽度无关。
-        列窄到放不下一行时（@max-5xl）整组独占第二行，避免和作者名挤在同一行里
-        只塞进去三个按钮、剩下八个掉到下一行那种半吊子状态。
+        正文列宽度是用户拖出来的，最窄 420px。十五个按钮即便全用图标也放不下，
+        所以首行只留每天都会点的几个，其余收进「更多」；整组 shrink-0、不换行，
+        需要让位时让左边的作者名去截断，绝不把按钮挤到第二行。
       -->
-      <div class="flex flex-wrap items-center gap-1 @max-5xl:w-full">
+      <div class="flex shrink-0 items-center gap-1">
         <!-- AI 摘要 -->
         <a-tooltip :title="summaryOpen ? '收起 AI 摘要' : '生成 AI 摘要'">
           <button
@@ -464,105 +489,6 @@ onBeforeUnmount(() => {
             <LoadingOutlined v-if="translating" />
             <TranslationOutlined v-else />
             <span class="hidden @5xl:inline">{{ translating ? '翻译中…' : '全文翻译' }}</span>
-          </button>
-        </a-tooltip>
-
-        <!-- 提取原网页全文 -->
-        <a-tooltip v-if="article.url" :title="isFullFetched ? '原网页全文已就绪（点击重新提取）' : '提取原网页全文（免跳转阅读）'">
-          <button
-            type="button"
-            class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-xs font-medium spring-transition active:scale-95 cursor-pointer shadow-2xs"
-            :class="
-              isFullFetched
-                ? 'border border-[var(--primary-color)]/30 bg-[var(--primary-color)]/10 text-[var(--primary-color)] font-semibold shadow-xs'
-                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--text-primary)] border border-transparent hover:border-[var(--border-subtle)]'
-            "
-            data-testid="action-fetch-full"
-            :disabled="fetchingFullContent"
-            @click="emit('fetchFullContent')"
-          >
-            <LoadingOutlined v-if="fetchingFullContent" class="animate-spin" />
-            <ThunderboltOutlined v-else-if="!isFullFetched" />
-            <CheckCircleOutlined v-else />
-            <span class="hidden @5xl:inline">{{ fetchingFullContent ? '提取中…' : isFullFetched ? '已提取全文' : '提取全文' }}</span>
-          </button>
-        </a-tooltip>
-
-        <!-- 阅读模式切换：抽取正文 / 原网页 -->
-        <a-tooltip :title="viewModeTitle">
-          <button
-            type="button"
-            class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-xs font-medium spring-transition active:scale-95 cursor-pointer shadow-2xs"
-            :class="
-              effectiveViewMode === 'webpage'
-                ? 'border border-[var(--primary-color)]/30 bg-[var(--primary-color)]/10 text-[var(--primary-color)] font-semibold shadow-xs'
-                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--text-primary)] border border-transparent hover:border-[var(--border-subtle)]'
-            "
-            :disabled="viewModeSwitching"
-            data-testid="action-view-mode"
-            @click="toggleViewMode"
-          >
-            <GlobalOutlined v-if="effectiveViewMode === 'webpage'" />
-            <ReadOutlined v-else />
-            <span class="hidden @5xl:inline">{{ effectiveViewMode === 'webpage' ? '原网页' : '纯正文' }}</span>
-          </button>
-        </a-tooltip>
-
-        <!-- 简繁转换精简小按钮 -->
-        <a-tooltip :title="chineseVariantTitle">
-          <button
-            type="button"
-            class="inline-flex shrink-0 items-center justify-center rounded-lg px-2 py-1 text-xs font-bold spring-transition active:scale-95 cursor-pointer shadow-2xs"
-            :class="
-              settings.chineseVariant !== 'original'
-                ? 'border border-[var(--primary-color)]/40 bg-[var(--primary-color)]/10 text-[var(--primary-color)] shadow-xs'
-                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--text-primary)] border border-[var(--border-subtle)]'
-            "
-            data-testid="action-chinese-toggle"
-            @click="handleChineseToggle"
-          >
-            <span>{{ chineseVariantLabel }}</span>
-          </button>
-        </a-tooltip>
-
-        <!-- 语音朗读 -->
-        <a-tooltip :title="canSpeak ? (speaking ? '停止播放' : '朗读全文') : '当前浏览器不支持朗读'">
-          <button
-            class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-xs font-medium spring-transition active:scale-95 cursor-pointer shadow-2xs"
-            :class="
-              speaking
-                ? 'bg-[var(--primary-color)] text-white shadow-xs font-semibold'
-                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-sunken)] disabled:opacity-40 border border-transparent hover:border-[var(--border-subtle)]'
-            "
-            :disabled="!canSpeak"
-            data-testid="action-speak"
-            @click="speak"
-          >
-            <SoundOutlined />
-            <span class="hidden @5xl:inline">{{ speaking ? '停止播放' : '朗读' }}</span>
-          </button>
-        </a-tooltip>
-
-        <!-- 朗读倍速 -->
-        <a-tooltip v-if="speaking" title="切换语速">
-          <button
-            class="shrink-0 whitespace-nowrap rounded-lg px-2 py-1 text-xs font-mono text-[var(--text-muted)] hover:bg-[var(--bg-surface-sunken)] cursor-pointer"
-            data-testid="action-rate"
-            @click="rate = rate === 1 ? 1.5 : rate === 1.5 ? 2 : 1; changeRate()"
-          >
-            {{ rate }}x
-          </button>
-        </a-tooltip>
-
-        <!-- 加入知识库 -->
-        <a-tooltip title="加入知识库">
-          <button
-            class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--primary-color)] spring-transition active:scale-95 cursor-pointer border border-transparent hover:border-[var(--border-subtle)]"
-            data-testid="action-kb"
-            @click="addToKb"
-          >
-            <DatabaseOutlined />
-            <span class="hidden @5xl:inline">加入知识库</span>
           </button>
         </a-tooltip>
 
@@ -609,50 +535,179 @@ onBeforeUnmount(() => {
               <ReadOutlined v-else />
             </button>
           </a-tooltip>
+        </div>
 
-          <a-tooltip v-if="article.url" title="打开原文链接（B）">
+        <!--
+          更多：低频操作收进来。
+          首行只保留每天都会点的几个，这样正文列再窄也不会掉到第二行。
+        -->
+        <div ref="moreEl" class="relative shrink-0">
+          <a-tooltip title="更多操作">
+            <button
+              type="button"
+              class="grid size-8 place-items-center rounded-xl text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--text-primary)] cursor-pointer border border-transparent hover:border-[var(--border-subtle)]"
+              :class="moreOpen ? 'bg-[var(--bg-surface-sunken)] text-[var(--text-primary)] border-[var(--border-subtle)]' : ''"
+              aria-label="更多操作"
+              aria-haspopup="menu"
+              :aria-expanded="moreOpen"
+              data-testid="action-more"
+              @click="moreOpen = !moreOpen"
+            >
+              <EllipsisOutlined class="text-sm" />
+            </button>
+          </a-tooltip>
+
+          <div
+            v-if="moreOpen"
+            class="absolute right-0 top-9 z-40 w-56 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-raised)] p-1 shadow-lg"
+            role="menu"
+            data-testid="more-menu"
+          >
+            <!-- 提取原网页全文 -->
+            <button
+              v-if="article.url"
+              type="button"
+              role="menuitem"
+              class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+              :disabled="fetchingFullContent"
+              data-testid="action-fetch-full"
+              @click="closeMore(); emit('fetchFullContent')"
+            >
+              <LoadingOutlined v-if="fetchingFullContent" class="animate-spin" />
+              <CheckCircleOutlined v-else-if="isFullFetched" class="text-[var(--primary-color)]" />
+              <ThunderboltOutlined v-else />
+              <span class="flex-1">
+                {{ fetchingFullContent ? '提取中…' : isFullFetched ? '重新提取全文' : '提取全文' }}
+              </span>
+              <span v-if="isFullFetched" class="text-[10px] text-[var(--text-muted)]">已就绪</span>
+            </button>
+
+            <!-- 阅读模式：抽取正文 / 原网页 -->
+            <button
+              type="button"
+              role="menuitem"
+              class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer"
+              :disabled="viewModeSwitching"
+              :title="viewModeTitle"
+              data-testid="action-view-mode"
+              @click="closeMore(); toggleViewMode()"
+            >
+              <GlobalOutlined v-if="effectiveViewMode === 'webpage'" />
+              <ReadOutlined v-else />
+              <span class="flex-1">阅读模式</span>
+              <span class="text-[10px] text-[var(--text-muted)]">
+                {{ effectiveViewMode === 'webpage' ? '原网页' : '纯正文' }}
+              </span>
+            </button>
+
+            <!-- 简繁转换 -->
+            <button
+              type="button"
+              role="menuitem"
+              class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--text-primary)] cursor-pointer"
+              :title="chineseVariantTitle"
+              data-testid="action-chinese-toggle"
+              @click="closeMore(); handleChineseToggle()"
+            >
+              <span class="grid size-3.5 place-items-center text-[10px] font-bold">文</span>
+              <span class="flex-1">简繁转换</span>
+              <span
+                class="text-[10px] font-bold"
+                :class="settings.chineseVariant !== 'original' ? 'text-[var(--primary-color)]' : 'text-[var(--text-muted)]'"
+              >
+                {{ chineseVariantLabel }}
+              </span>
+            </button>
+
+            <!-- 语音朗读 -->
+            <button
+              type="button"
+              role="menuitem"
+              class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+              :disabled="!canSpeak"
+              data-testid="action-speak"
+              @click="closeMore(); speak()"
+            >
+              <SoundOutlined />
+              <span class="flex-1">{{ speaking ? '停止播放' : '朗读全文' }}</span>
+              <span v-if="speaking" class="text-[10px] text-[var(--primary-color)] font-semibold">
+                {{ rate }}x
+              </span>
+            </button>
+
+            <!-- 朗读倍速：只在朗读中出现 -->
+            <button
+              v-if="speaking"
+              type="button"
+              role="menuitem"
+              class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--text-primary)] cursor-pointer"
+              data-testid="action-rate"
+              @click="rate = rate === 1 ? 1.5 : rate === 1.5 ? 2 : 1; changeRate()"
+            >
+              <span class="grid size-3.5 place-items-center text-[10px] font-bold">×</span>
+              <span class="flex-1">切换语速</span>
+              <span class="text-[10px] font-mono text-[var(--text-muted)]">{{ rate }}x</span>
+            </button>
+
+            <!-- 加入知识库 -->
+            <button
+              type="button"
+              role="menuitem"
+              class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--primary-color)] cursor-pointer"
+              data-testid="action-kb"
+              @click="closeMore(); addToKb()"
+            >
+              <DatabaseOutlined />
+              <span class="flex-1">加入知识库</span>
+            </button>
+
+            <!-- AI 伴读面板 -->
+            <button
+              type="button"
+              role="menuitem"
+              class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--primary-color)] cursor-pointer"
+              data-testid="action-assistant-toggle"
+              @click="closeMore(); toggleAssistant()"
+            >
+              <ThunderboltOutlined />
+              <span class="flex-1">AI 伴读助手</span>
+              <span class="text-[10px] text-[var(--text-muted)]">
+                {{ ui.isMobile ? (ui.assistantOpen ? '已展开' : '已收起') : (ui.rightCollapsed ? '已收起' : '已展开') }}
+              </span>
+            </button>
+
+            <!-- 打开原文 -->
             <a
+              v-if="article.url"
               :href="article.url"
               target="_blank"
               rel="noopener noreferrer"
-              class="grid size-8 place-items-center rounded-xl text-xs text-[var(--text-muted)] hover:text-[var(--primary-color)] hover:bg-[var(--bg-surface-sunken)] cursor-pointer border border-transparent hover:border-[var(--border-subtle)]"
+              role="menuitem"
+              class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--primary-color)] cursor-pointer"
+              data-testid="action-open-original"
+              @click="closeMore()"
             >
               <LinkOutlined />
+              <span class="flex-1">打开原文链接</span>
+              <span class="text-[10px] text-[var(--text-muted)]">B</span>
             </a>
-          </a-tooltip>
 
-          <a-tooltip title="不再显示这篇（H）">
+            <div class="my-1 h-[1px] bg-[var(--border-subtle)]" />
+
+            <!-- 隐藏这篇 -->
             <button
-              class="grid size-8 place-items-center rounded-xl text-xs text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-sunken)] hover:text-rose-500 cursor-pointer border border-transparent hover:border-[var(--border-subtle)]"
-              aria-label="隐藏这篇"
+              type="button"
+              role="menuitem"
+              class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-surface-sunken)] hover:text-rose-500 cursor-pointer"
               data-testid="action-hide"
-              @click="emit('hide')"
+              @click="closeMore(); emit('hide')"
             >
               <StopOutlined />
+              <span class="flex-1">不再显示这篇</span>
+              <span class="text-[10px] text-[var(--text-muted)]">H</span>
             </button>
-          </a-tooltip>
+          </div>
         </div>
-
-        <!-- 分隔线 -->
-        <div class="h-4 w-[1px] bg-[var(--border-subtle)] mx-0.5 shrink-0" />
-
-        <!-- AI 伴读展开联动按钮 -->
-        <a-tooltip :title="ui.rightCollapsed ? '展开 AI 伴读助手 (Ctrl+J)' : '收起 AI 伴读助手'">
-          <button
-            type="button"
-            class="group relative inline-flex items-center justify-center shrink-0 gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-semibold spring-transition cursor-pointer shadow-xs"
-            :class="[
-              ui.isMobile
-                ? (ui.assistantOpen ? 'bg-[var(--primary-color)] text-white border-transparent' : 'border-[var(--border-subtle)] bg-[var(--bg-surface-raised)] text-[var(--text-secondary)]')
-                : (!ui.rightCollapsed ? 'bg-[var(--primary-color)] text-white border-transparent' : 'border-[var(--border-subtle)] bg-[var(--bg-surface-raised)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--primary-color)]/40 hover:bg-[var(--primary-color)]/5')
-            ]"
-            data-testid="action-assistant-toggle"
-            @click="toggleAssistant"
-          >
-            <ThunderboltOutlined class="text-xs" />
-            <span class="hidden @5xl:inline">AI 伴读</span>
-          </button>
-        </a-tooltip>
       </div>
     </div>
 

@@ -580,8 +580,14 @@ html.dark .ant-tooltip .ant-tooltip-arrow::before {
 a {
   text-underline-offset: 3px;
 }
+/* 标题用 pretty 而不是 balance。balance 会主动把多行拉成等长，哪怕第一行还有
+   空间也会提前断行 —— 实测同一条 19 字标题（450px 宽、36px 字）：
+     balance  55% / 63% / 70%   ← 三行都不满
+     pretty   85% / 86% / 16%
+     wrap     85% / 94% /  8%
+   pretty 只在末行避免孤字，前几行照常填满，读起来才是自然的断句。 */
 h1, h2, h3, h4 {
-  text-wrap: balance;
+  text-wrap: pretty;
 }
 p {
   text-wrap: pretty;

@@ -16,7 +16,7 @@ from airss.feed import scripts
 from airss.feed.fetch import fetch
 from airss.feed.model import FeedFormatError, ParsedFeed
 from airss.feed.source import TYPE_RSS, TYPE_SCRIPT, ParseRequest, build_source
-from airss.feed.urls import URLError, normalize_url
+from airss.feed.urls import URLError, fetchable_url, normalize_url
 
 log = logging.getLogger(__name__)
 
@@ -67,14 +67,17 @@ async def preview(
 
     try:
         normalized = normalize_url(raw)
+        # 抓取要用保留原协议的地址：normalize_url 会把 http 改写成 https，
+        # 而自建的 RSSHub / Miniflux 通常只监听 http。
+        target = fetchable_url(raw)
     except URLError as exc:
         raise PreviewError(f"地址格式不正确：{exc}") from None
 
     if source_type == TYPE_SCRIPT:
-        parsed = await _parse_script(normalized, source_config or {}, data_dir)
+        parsed = await _parse_script(target, source_config or {}, data_dir)
     else:
         try:
-            result = await fetch(normalized, client=client, resolver=resolver)
+            result = await fetch(target, client=client, resolver=resolver)
         except Exception as exc:  # noqa: BLE001 - 全部转成可读消息
             raise PreviewError(str(exc) or "无法访问该地址") from None
 

@@ -32,6 +32,7 @@ __all__ = [
     "CATEGORY_GENERAL",
     "CATEGORY_INTEGRATION",
     "CATEGORY_SEARCH",
+    "CATEGORY_SECURITY",
     "CATEGORY_STORAGE",
     "KIND_BOOL",
     "KIND_FLOAT",
@@ -58,6 +59,7 @@ CATEGORY_GENERAL = "general"
 CATEGORY_SEARCH = "search"
 CATEGORY_STORAGE = "storage"
 CATEGORY_INTEGRATION = "integration"
+CATEGORY_SECURITY = "security"
 
 _TRUE = frozenset({"1", "true", "yes", "on"})
 _FALSE = frozenset({"0", "false", "no", "off", ""})
@@ -270,6 +272,19 @@ MEDIA_MAX_AGE_DAYS = SettingSpec(
     dedicated_ui=True,
 )
 
+ALLOW_PRIVATE_NETWORKS = SettingSpec(
+    key="fetch.allow_private_networks",
+    kind=KIND_BOOL,
+    default=False,
+    label="允许订阅内网与自建源",
+    description=(
+        "开启后可以填写 192.168.x.x、10.x.x.x 这类内网地址，"
+        "以及 1200、3000 这类非标准端口——自建 RSSHub、Miniflux 都需要它。"
+        "代价是服务端从此能请求你的内网，只在自己人用这个实例时才开。"
+    ),
+    category=CATEGORY_SECURITY,
+)
+
 AI_CONFIG = SettingSpec(
     key="ai_config",
     kind=KIND_JSON,
@@ -291,6 +306,7 @@ SETTINGS: tuple[SettingSpec, ...] = (
     MEDIA_ENABLED,
     MEDIA_MAX_SIZE_MB,
     MEDIA_MAX_AGE_DAYS,
+    ALLOW_PRIVATE_NETWORKS,
     AI_CONFIG,
 )
 

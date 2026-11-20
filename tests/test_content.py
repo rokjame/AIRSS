@@ -653,3 +653,240 @@ async def test_get_content_cleans_legacy_aspect_boxes(db, clock):
     # text 字段不动：清洗只影响渲染，不影响检索与 AI 输入
     assert stored["text"] == "正文内容。" * 60
 
+
+# ---- Telegram 单帖 ----
+
+# t.me 单帖页的静态 HTML：正文由 JS 挂载，服务端只吐出这排按钮。
+_TELEGRAM_SHELL = """<!doctype html>
+<html><body>
+<div class="tgme_page_widget_actions">
+  <a class="tgme_action_button_new" href="//telegram.org/dl">Download</a>
+  <a class="tgme_action_button_new" href="/context">Context</a>
+  <a class="tgme_action_button_new" href="/embed">Embed</a>
+  <a class="tgme_action_button_new" href="/view">View In Channel</a>
+  <a class="tgme_action_button_new" href="/copy">Copy</a>
+</div>
+</body></html>"""
+
+# 小部件版：图片走 background-image，正文在 .js-message_text，
+# 被引用的上一条在 .tgme_widget_message_reply 里。
+_TELEGRAM_WIDGET = """<!doctype html>
+<html><body>
+<div class="tgme_widget_message" data-post="tnews365/35777">
+  <div class="tgme_widget_message_user"><a href="https://t.me/tnews365"><img src="https://cdn5.telesco.pe/avatar.jpg"></a></div>
+  <div class="tgme_widget_message_bubble">
+    <a class="tgme_widget_message_bubble_logo" href="//core.telegram.org/widgets"></a>
+    <div class="tgme_widget_message_author"><a href="https://t.me/tnews365"><span>频道名</span></a></div>
+    <a class="tgme_widget_message_reply" href="https://t.me/tnews365/35772">
+      <div class="tgme_widget_message_author"><span>频道名</span></div>
+      <div class="tgme_widget_message_text js-message_reply_text">这是被引用的上一条，绝不该出现在本条正文里。</div>
+    </a>
+    <a class="tgme_widget_message_photo_wrap" href="https://t.me/tnews365/35777"
+       style="width:800px;background-image:url('https://cdn5.telesco.pe/photo.jpg')"></a>
+    <div class="tgme_widget_message_text js-message_text" dir="auto">本条正文第一段。<br>第二段带一个<a href="/s/abc">站内链接</a>。</div>
+    <div class="tgme_widget_message_footer js-message_footer">
+      <span class="tgme_widget_message_views">36.1K</span>
+      <time datetime="2026-11-12T13:57:07+00:00">Nov 12 at 13:57</time>
+    </div>
+  </div>
+</div>
+</body></html>"""
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("https://t.me/tnews365/35794", "https://t.me/tnews365/35794?embed=1&discussion=0"),
+        ("https://t.me/s/tnews365/35794", "https://t.me/tnews365/35794?embed=1&discussion=0"),
+        ("http://t.me/tnews365/35794/", "https://t.me/tnews365/35794?embed=1&discussion=0"),
+        # 已经是小部件地址就不要再套一层参数
+        ("https://t.me/tnews365/35794?embed=1", "https://t.me/tnews365/35794?embed=1"),
+        # 频道列表页本身是服务端渲染，不该被改写
+        ("https://t.me/s/tnews365", None),
+        ("https://example.com/post/1", None),
+        ("https://t.me/tnews365", None),
+    ],
+)
+def test_telegram_widget_url_rewrites_only_single_posts(raw, expected):
+    from airss.feed.content import telegram_widget_url
+
+    assert telegram_widget_url(raw) == expected
+
+
+def test_extract_reads_telegram_widget_but_not_the_button_shell():
+    """静态单帖页只剩按钮；小部件页才是正文。"""
+    assert extract(_TELEGRAM_SHELL) is None
+
+    result = extract(_TELEGRAM_WIDGET, base_url="https://t.me/tnews365/35777")
+    assert result is not None
+    assert "本条正文第一段" in result.text
+    assert "第二段" in result.text
+    # 引用上一条、频道名、浏览量都不是这条消息的内容
+    assert "被引用的上一条" not in result.text
+    assert "36.1K" not in result.text
+    assert "频道名" not in result.text
+    assert "Download" not in result.text
+
+
+def test_extract_turns_telegram_background_image_into_img():
+    """小部件用 background-image 铺图，没有 <img>，前端认不出来。"""
+    result = extract(_TELEGRAM_WIDGET, base_url="https://t.me/tnews365/35777")
+    assert result is not None
+    assert "<img" in result.html
+    assert "https://cdn5.telesco.pe/photo.jpg" in result.html
+
+
+def test_extract_absolutizes_links_inside_telegram_text():
+    result = extract(_TELEGRAM_WIDGET, base_url="https://t.me/tnews365/35777")
+    assert result is not None
+    assert "https://t.me/s/abc" in result.html
+
+
+def test_is_telegram_menu_text_spots_legacy_junk():
+    """老版本把按钮排当成正文存了下来，这些条目必须重抓。"""
+    from airss.feed.content import is_telegram_menu_text
+
+    legacy = (
+        'Download Context Embed View In Channel <script async '
+        'src="https://telegram.org/js/telegram-widget.js?24"></script> Copy'
+    )
+    assert is_telegram_menu_text(legacy) is True
+    assert is_telegram_menu_text("乌克兰已在4天内连续3次袭击克里米亚大桥。") is False
+    assert is_telegram_menu_text(None) is False
+
+
+async def test_stored_telegram_menu_is_refetched(db, clock):
+    """存成按钮排的老条目要能自动自救，而不是永远显示空白。"""
+    article_id = await make_article(db, clock, url="https://t.me/tnews365/35777")
+    await db.execute(
+        "INSERT INTO article_contents (article_id, html, text, source, fetched_at) "
+        "VALUES (?, ?, ?, 'fetch', '2026-01-01T00:00:00.000000Z')",
+        (
+            article_id,
+            "<div>Download Context Embed View In Channel Copy</div>",
+            "Download Context Embed View In Channel Copy",
+        ),
+    )
+
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(
+            200, content=_TELEGRAM_WIDGET.encode(), headers={"content-type": "text/html"}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await fetch_full_content(db, article_id, now=clock, client=client)
+
+    # 抓的是小部件地址，不是文章里那个 JS 空壳
+    assert seen == ["https://t.me/tnews365/35777?embed=1&discussion=0"]
+    assert result is not None
+    assert "本条正文第一段" in str(result["text"])
+
+
+# 视频帖：mp4 地址带几小时就过期的 token，写进正文明天就打不开；
+# 封面图地址固定，留着当海报，播放交给原帖。
+_TELEGRAM_VIDEO = """<!doctype html>
+<html><body>
+<div class="tgme_widget_message" data-post="durov/546">
+  <div class="tgme_widget_message_bubble">
+    <div class="tgme_widget_message_author"><span>频道名</span></div>
+    <a class="tgme_widget_message_video_player js-message_video_player" href="https://t.me/durov/546">
+      <i class="tgme_widget_message_video_thumb"
+         style="background-image:url('https://cdn4.telesco.pe/thumb.jpg')"></i>
+      <div class="tgme_widget_message_video_wrap">
+        <video src="https://cdn4.telesco.pe/file/clip.mp4?token=SHORTLIVED" class="tgme_widget_message_video"></video>
+      </div>
+      <time class="message_video_duration js-message_video_duration">0:37</time>
+    </a>
+    <div class="tgme_widget_message_text js-message_text">视频配的说明文字。</div>
+  </div>
+</div>
+</body></html>"""
+
+# 文件/语音卡片：只有标题，真正的下载地址同样会过期。
+_TELEGRAM_DOCUMENT = """<!doctype html>
+<html><body>
+<div class="tgme_widget_message" data-post="meduzalive/150821">
+  <div class="tgme_widget_message_bubble">
+    <a class="tgme_widget_message_document_wrap" href="https://t.me/meduzalive/150821">
+      <div class="tgme_widget_message_document_icon accent_bg audio"></div>
+      <div class="tgme_widget_message_document">
+        <div class="tgme_widget_message_document_title">Требования Путина</div>
+        <div class="tgme_widget_message_document_extra">Радио Медуза</div>
+      </div>
+    </a>
+    <div class="tgme_widget_message_text js-message_text">节目简介一段。</div>
+  </div>
+</div>
+</body></html>"""
+
+# 相册帖：十张图夹在文字中间，统一提到开头会读成两组不相干的内容。
+_TELEGRAM_ALBUM = """<!doctype html>
+<html><body>
+<div class="tgme_widget_message" data-post="durov/300">
+  <div class="tgme_widget_message_bubble">
+    <a class="tgme_widget_message_photo_wrap" style="background-image:url('https://cdn4.telesco.pe/a.jpg')"></a>
+    <div class="tgme_widget_message_text js-message_text">第一段文字。</div>
+    <a class="tgme_widget_message_photo_wrap" style="background-image:url('https://cdn4.telesco.pe/b.jpg')"></a>
+    <div class="tgme_widget_message_text js-message_text">第二段文字。</div>
+  </div>
+</div>
+</body></html>"""
+
+
+def test_extract_telegram_video_keeps_poster_and_drops_expiring_src():
+    result = extract(_TELEGRAM_VIDEO, base_url="https://t.me/durov/546")
+    assert result is not None
+    # 过期签名地址绝对不能进正文
+    assert "token=SHORTLIVED" not in result.html
+    assert ".mp4" not in result.html
+    # 固定地址的封面留着，并且能点回原帖
+    assert "https://cdn4.telesco.pe/thumb.jpg" in result.html
+    assert 'href="https://t.me/durov/546"' in result.html
+    assert "视频" in result.text
+    # 说明文字还在
+    assert "视频配的说明文字" in result.text
+
+
+def test_extract_telegram_document_keeps_title_as_link():
+    result = extract(_TELEGRAM_DOCUMENT, base_url="https://t.me/meduzalive/150821")
+    assert result is not None
+    assert "Требования Путина" in result.text
+    # 音频卡片要标出来，否则读者以为这是正文里的一句话
+    assert "音频" in result.text
+    assert 'href="https://t.me/meduzalive/150821"' in result.html
+
+
+def test_extract_telegram_keeps_media_in_document_order():
+    """相册帖的图片与文字必须按原顺序排，不能把图都提到开头。"""
+    result = extract(_TELEGRAM_ALBUM, base_url="https://t.me/durov/300")
+    assert result is not None
+    order = [
+        result.html.find("a.jpg"),
+        result.html.find("第一段文字"),
+        result.html.find("b.jpg"),
+        result.html.find("第二段文字"),
+    ]
+    assert -1 not in order
+    assert order == sorted(order)
+
+
+def test_extract_telegram_photo_is_not_wrapped_in_link():
+    """正文图片外面不能包 <a>：点了会跳外站，而这该打开灯箱。"""
+    result = extract(_TELEGRAM_ALBUM, base_url="https://t.me/durov/300")
+    assert result is not None
+    assert "<figure><img" in result.html
+    assert "<figure><a" not in result.html
+
+
+def test_extract_telegram_media_only_post_is_not_rejected():
+    """只发一段视频、没有文字的帖子不该因为凑不够字数被判抽取失败。"""
+    bare = _TELEGRAM_VIDEO.replace(
+        '<div class="tgme_widget_message_text js-message_text">视频配的说明文字。</div>', ""
+    )
+    result = extract(bare, base_url="https://t.me/durov/546")
+    assert result is not None
+    assert "https://cdn4.telesco.pe/thumb.jpg" in result.html
+

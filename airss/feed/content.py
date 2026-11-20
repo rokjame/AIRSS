@@ -87,6 +87,43 @@ CONTENT_SELECTORS = (
 # 正文至少要这么多字符才认，否则认为抽失败了。中文短文章也在 100 字上下。
 MIN_CONTENT_CHARS = 100
 
+# Telegram 单帖页。正文由 JS 挂载，静态 HTML 里只有一排操作按钮（Download /
+# Context / Embed / View In Channel / Copy），抓下来就是一片空白；给地址加
+# embed=1 才是服务端渲染的小部件版本，正文、图片、引用都写在 HTML 里。
+# 小部件把图片地址写在 style 的 background-image 里，没有 <img>。
+_TELEGRAM_BG_IMAGE_RE = re.compile(
+    r"""background-image\s*:\s*url\(\s*(['"]?)([^'")]+)\1\s*\)""", re.I
+)
+# 小部件里不属于这条消息的部分：品牌角标、气泡尾巴、频道名与头像、引用上一条、
+# 页脚（频道链接、浏览量、时间）。引用块本身也带 .tgme_widget_message_text，
+# 不先删就会把上一条新闻混进正文，读者会看到两段不相关的内容。
+_TELEGRAM_NOISE = (
+    ".tgme_widget_message_bubble_logo",
+    ".tgme_widget_message_bubble_tail",
+    ".tgme_widget_message_author",
+    ".tgme_widget_message_footer",
+    ".tgme_widget_message_reply",
+    ".tgme_widget_message_user",
+    ".tgme_widget_message_link_preview",
+    ".tgme_widget_message_service_message",
+)
+# 一条 Telegram 消息常常只有一句话。照整页的 100 字门槛会把它们全判成抽取失败。
+_TELEGRAM_MIN_CHARS = 10
+# 老版本抓 t.me 时唯一能拿到的文字，用来认出"存成正文的一排按钮"。
+_TELEGRAM_MENU_MARKERS = ("View In Channel", "View in Channel")
+
+# 一条消息里的媒体块，按文档顺序取。图片用背景图铺；视频是 <video> 套在播放器
+# 链接里；文件/语音是文档卡片；投票是选项列表。
+_TELEGRAM_MEDIA_SELECTOR = (
+    ".tgme_widget_message_photo_wrap, "
+    ".tgme_widget_message_video_player, "
+    ".tgme_widget_message_document_wrap, "
+    ".tgme_widget_message_poll"
+)
+# 视频文件本身带 `?token=...`，那是几小时就过期的签名，写进正文等于存一个
+# 明天就打不开的地址。只留封面图（固定地址）加一个回原帖的链接。
+_TELEGRAM_DOC_ICON = "tgme_widget_message_document_icon"
+
 BLOCK_TAGS = ("p", "div", "section", "br", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote")
 
 # 播放器外壳。不少站点（BBC、CNN、各类 WordPress 视频主题）的播放器由 JS 挂载，
@@ -131,6 +168,10 @@ def extract(html: str, *, base_url: str | None = None) -> ExtractedContent | Non
     """
     tree = LexborHTMLParser(html)
 
+    telegram = _extract_telegram(tree, base_url=base_url)
+    if telegram is not None:
+        return telegram
+
     for selector in NOISE_SELECTORS:
         for node in tree.css(selector):
             node.decompose()
@@ -163,6 +204,195 @@ def extract(html: str, *, base_url: str | None = None) -> ExtractedContent | Non
             return ExtractedContent(html=best.html or "", text=text)
 
     return None
+
+
+def telegram_widget_url(url: str) -> str | None:
+    """把 Telegram 帖子地址换成服务端渲染的小部件地址。
+
+    `https://t.me/tnews365/35794` 的静态 HTML 里没有正文——正文由
+    telegram-widget.js 挂载，抓下来只有一排操作按钮。加 `?embed=1` 走的是
+    另一套模板，正文、图片、引用都在服务端拼好。频道列表页 `t.me/s/xxx`
+    本来就是服务端渲染，不用换。返回 None 表示这不是单帖地址。
+    """
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https"):
+        return None
+    if (parts.hostname or "").lower() not in ("t.me", "www.t.me", "telegram.me"):
+        return None
+    # 频道列表页是 /s/<name>，单帖是 /<name>/<id>。带 /s/ 前缀的单帖也认。
+    segments = [seg for seg in parts.path.split("/") if seg]
+    if len(segments) == 3 and segments[0] == "s":
+        segments = segments[1:]
+    if len(segments) != 2 or not segments[1].isdigit():
+        return None
+    if "embed=1" in (parts.query or ""):
+        return url
+    return f"https://t.me/{segments[0]}/{segments[1]}?embed=1&discussion=0"
+
+
+def _extract_telegram(tree: LexborHTMLParser, *, base_url: str | None) -> ExtractedContent | None:
+    """抽 Telegram 小部件的单条消息。不是小部件页就返回 None。
+
+    小部件的结构：`.tgme_widget_message` 里依次是头像、频道名、被引用的上一条、
+    媒体、本条正文、页脚。只有 `.js-message_text` 是这条消息自己的内容。
+    正文里可能有 `<br>` 与链接，没有 `<p>`，所以不走段落密度打分。
+
+    媒体按文档顺序穿插着重建，不能先图后文——相册帖里图片夹在几段文字中间，
+    统一提到开头会读成两组不相干的内容。
+    """
+    message = tree.css_first(".tgme_widget_message")
+    if message is None:
+        return None
+
+    for selector in _TELEGRAM_NOISE:
+        for node in message.css(selector):
+            node.decompose()
+
+    post = _telegram_post_url(message, base_url)
+    parts: list[str] = []
+    has_media = False
+    for node, kind in _telegram_blocks(message):
+        if kind == "text":
+            _absolutize_links(node, base_url or "https://t.me")
+            wrapper = LexborHTMLParser(f"<body><div>{node.html or ''}</div></body>")
+            block = wrapper.body.first_child if wrapper.body is not None else None
+            if block is not None:
+                parts.append(block.html or "")
+            continue
+        html = _telegram_media_html(node, kind=kind, post=post)
+        if html:
+            parts.append(html)
+            has_media = True
+
+    if not parts:
+        return None
+
+    fragment = "".join(parts)
+    text = _normalized_text(LexborHTMLParser(f"<body>{fragment}</body>").body) if fragment else ""
+    # 纯媒体帖（只发了一段视频）没有正文，不该因为字数不够被判失败
+    if not has_media and len(text) < _TELEGRAM_MIN_CHARS:
+        return None
+    return ExtractedContent(html=fragment, text=text)
+
+
+def _telegram_blocks(message: LexborNode) -> Iterator[tuple[LexborNode, str]]:
+    """按文档顺序吐出正文节点与媒体节点。
+
+    用 `css("*")` 遍历而不是 `iter()`：后者只给直接子节点，而正文与媒体都嵌在
+    气泡的几层包装里。
+    """
+    for node in message.css("*"):
+        classes = (node.attributes.get("class") or "").split()
+        if "tgme_widget_message_text" in classes:
+            yield node, "text"
+            continue
+        kind = _telegram_media_kind(classes)
+        if kind is not None:
+            yield node, kind
+
+
+def _telegram_media_kind(classes: list[str]) -> str | None:
+    for kind, name in (
+        ("photo", "tgme_widget_message_photo_wrap"),
+        ("video", "tgme_widget_message_video_player"),
+        ("document", "tgme_widget_message_document_wrap"),
+        ("poll", "tgme_widget_message_poll"),
+    ):
+        if name in classes:
+            return kind
+    return None
+
+
+def _telegram_post_url(message: LexborNode, base_url: str | None) -> str | None:
+    """这条消息在原站点的地址，用来给媒体块挂一个"回原帖"的入口。"""
+    data_post = (message.attributes.get("data-post") or "").strip()
+    if data_post:
+        host = urlsplit(base_url or "").netloc or "t.me"
+        return f"https://{host}/{data_post}"
+    if base_url:
+        return base_url.split("?", 1)[0]
+    return None
+
+
+def _telegram_media_html(node: LexborNode, *, kind: str, post: str | None) -> str:
+    """把一块媒体重建成前端能渲染的 HTML。"""
+    if kind == "photo":
+        src = _telegram_photo_src(node)
+        # 图片不包链接：包了之后点图会跳去外站，而正文图片的默认行为是
+        # 打开灯箱（ArticleReader 的 onContentClick 只看 target 是不是 IMG）。
+        if src:
+            return f'<figure><img src="{html_lib.escape(src, quote=True)}" alt=""></figure>'
+        return ""
+
+    if kind == "video":
+        # 视频文件本身是带几小时有效期的签名地址，存进正文明天就打不开；
+        # 封面图地址是固定的，留着当海报，播放交给原帖。
+        thumb = node.css_first(".tgme_widget_message_video_thumb")
+        src = _telegram_photo_src(thumb) if thumb is not None else None
+        return _telegram_figure(src, post=post, caption="视频 · 打开原帖播放") if src else ""
+
+    if kind == "document":
+        return _telegram_document_html(node, post=post)
+
+    # 投票：选项结构各版本不一，把问题和选项当一段文字留下即可
+    text = _normalized_text(node)
+    return f"<p>投票：{html_lib.escape(text)}</p>" if text else ""
+
+
+def _telegram_figure(src: str, *, post: str | None, caption: str = "") -> str:
+    """海报式媒体块：图可点回原帖，下面是说明。
+
+    只用于视频这类「正文里放不了原件」的媒体。普通图片不要走这里——包了
+    链接之后点图会跳外站，正文图片该打开的是灯箱。
+    """
+    img = f'<img src="{html_lib.escape(src, quote=True)}" alt="">'
+    if post:
+        img = f'<a href="{html_lib.escape(post, quote=True)}">{img}</a>'
+    cap = f"<figcaption>{html_lib.escape(caption)}</figcaption>" if caption else ""
+    return f"<figure>{img}{cap}</figure>"
+
+
+def _telegram_document_html(node: LexborNode, *, post: str | None) -> str:
+    """文件/语音卡片：只有标题和副标题，真正的文件地址同样会过期。"""
+    title_node = node.css_first(".tgme_widget_message_document_title")
+    extra_node = node.css_first(".tgme_widget_message_document_extra")
+    title = _normalized_text(title_node) if title_node is not None else ""
+    extra = _normalized_text(extra_node) if extra_node is not None else ""
+    if not title:
+        title = "附件"
+    icon = node.css_first(f".{_TELEGRAM_DOC_ICON}")
+    classes = (icon.attributes.get("class") or "").split() if icon is not None else []
+    label = "音频" if "audio" in classes else "文件"
+    name = html_lib.escape(title)
+    if post:
+        name = f'<a href="{html_lib.escape(post, quote=True)}">{name}</a>'
+    tail = f"（{html_lib.escape(extra)}）" if extra else ""
+    return f"<p>{label}：{name}{tail}</p>"
+
+
+def _telegram_photo_src(photo: LexborNode) -> str | None:
+    """从 `style="background-image:url('...')"` 里取图片地址。"""
+    style = photo.attributes.get("style") or ""
+    match = _TELEGRAM_BG_IMAGE_RE.search(style)
+    if match is None:
+        return None
+    src = match.group(2).strip()
+    return src or None
+
+
+def is_telegram_menu_text(text: str | None) -> bool:
+    """判断库里存的正文是不是 Telegram 页面那排操作按钮。
+
+    老版本抓 `t.me/<channel>/<id>` 时静态页只有 JS 空壳，唯一能凑够 100 字的
+    就是 Download / Context / Embed / View In Channel / Copy 这排按钮，于是
+    被当成"提取成功"存了下来。这些条目得强制重抓，否则用户永远看着空白。
+    """
+    if not text:
+        return False
+    return any(marker in text for marker in _TELEGRAM_MENU_MARKERS)
 
 
 def _extract_with_readability(html: str, *, base_url: str | None) -> ExtractedContent | None:
@@ -568,8 +798,14 @@ def needs_full_text(stored: dict[str, object] | None) -> bool:
     - `fetch`：从原网页抓到的全文，最可信，不再重复抓。
     - `feed`：订阅源自己给了长文（content:encoded），也没必要抓。
     - `excerpt`：订阅源只给了摘要，需要补抓。
+
+    例外是老版本把 Telegram 页面的操作按钮存成了正文：那时 source 也是
+    `fetch`，但内容只有一排 Download / Context / Embed。这种必须重抓，
+    否则用户点开永远是空的。
     """
     if stored is None or not stored.get("html"):
+        return True
+    if is_telegram_menu_text(str(stored.get("text") or "")):
         return True
     return stored.get("source") == "excerpt"
 
@@ -634,10 +870,12 @@ async def fetch_full_content(
         await save_content_error(db, article_id, error="文章没有链接，无法补抓正文", now=now)
         return await get_content(db, article_id)
 
+    # Telegram 帖子页是 JS 空壳，抓 embed 版才有正文。original 留着报错时提示原地址。
+    target = telegram_widget_url(url) or url
     try:
-        result = await fetch(url, client=client, resolver=resolver)
+        result = await fetch(target, client=client, resolver=resolver)
     except Exception as exc:  # noqa: BLE001 - 补抓失败不该冒泡到请求层
-        log.info("补抓正文失败 article=%s url=%s: %s", article_id, url, exc)
+        log.info("补抓正文失败 article=%s url=%s: %s", article_id, target, exc)
         await save_content_error(db, article_id, error=str(exc) or "抓取失败", now=now)
         return await get_content(db, article_id)
 
@@ -649,7 +887,12 @@ async def fetch_full_content(
 
     extracted = extract(page, base_url=result.final_url)
     if extracted is None:
-        await save_content_error(db, article_id, error="未能从页面中识别出正文", now=now)
+        await save_content_error(
+            db,
+            article_id,
+            error=f"未能从页面中识别出正文（{target}）",
+            now=now,
+        )
         return await get_content(db, article_id)
 
     await save_content(

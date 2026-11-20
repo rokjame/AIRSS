@@ -105,7 +105,9 @@ async def import_entries(
             try:
                 feed = await create_feed(
                     db,
-                    url=normalized,
+                    # url 存原始地址：刷新时抓的是它，改写协议会让自建的
+                    # HTTP 源永远连不上。url_normalized 才是去重用的规范形式。
+                    url=entry.url,
                     url_normalized=probe.url_normalized,
                     title=probe.title or entry.title,
                     link=probe.link or entry.html_url,

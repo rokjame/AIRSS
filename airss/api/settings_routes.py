@@ -15,6 +15,7 @@ from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel
 
 from airss.auth.http import AdminUser
+from airss.feed import ssrf
 from airss.store import settings_schema
 from airss.store.clock import Clock
 from airss.store.db import Database
@@ -64,4 +65,7 @@ async def update_settings(
         ) from None
     if updated:
         log.info("设置被更新：%s", ", ".join(sorted(updated)))
+    if settings_schema.ALLOW_PRIVATE_NETWORKS.key in payload.values:
+        # 抓取策略缓存在内存里，改完立刻同步，否则要等到重启才生效
+        await ssrf.load_policy(db)
     return SettingsUpdateResponse(updated=updated)

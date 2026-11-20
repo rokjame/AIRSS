@@ -20,9 +20,6 @@ import {
   LogoutOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
-  StarOutlined,
-  ClockCircleOutlined,
-  InboxOutlined,
 } from '@ant-design/icons-vue'
 
 import { useFeedStore, type Filter } from '@/stores/feed'
@@ -47,21 +44,19 @@ const ui = useUiStore()
 const userMenuOpen = ref(false)
 const expanded = ref<Set<string>>(new Set())
 
-// 核心主导航：精简聚焦于核心阅读与内容
+// 核心主导航：只留两个日常入口。全部 / 收藏 / 稍后读已经在列表头的四段筛选条里，
+// 这两处重复会让侧栏显得空而长，用户明确要求删掉。
 const nav = [
   { name: 'home', label: '今日主页', icon: CompassOutlined, badge: false, path: '/home' },
   { name: 'unread', label: '未读文章', icon: ReadOutlined, badge: true, path: '/unread' },
-  { name: 'all', label: '全部文章', icon: InboxOutlined, badge: false, path: '/all' },
-  { name: 'favorites', label: '收藏', icon: StarOutlined, badge: false, path: '/favorites' },
-  { name: 'read-later', label: '稍后读', icon: ClockCircleOutlined, badge: false, path: '/read-later' },
   { name: 'stats', label: '阅读统计', icon: BarChartOutlined, badge: false, path: '/stats' },
 ]
 
 /**
  * 每个导航项对应的 filter。
  *
- * 收藏 / 稍后读 / 全部原先只能从列表头的四段筛选条进入，用户得先随便点开
- * 一个列表才找得到。这三个是日常高频入口，必须能一步到达。
+ * 只用于「正在读某篇文章」时判断侧栏哪一项高亮：详情页沿用进入前那一档筛选，
+ * route 记不住它，只能看 store。
  */
 const navFilter: Record<string, Filter> = {
   unread: 'unread',
