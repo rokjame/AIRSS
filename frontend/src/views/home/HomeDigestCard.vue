@@ -109,7 +109,7 @@ function formatRelativeTime(dateStr: string): string {
           :src="article.image_url"
           :alt="article.title"
           loading="lazy"
-          referrerpolicy="no-referrer"
+          referrerpolicy="strict-origin-when-cross-origin"
           class="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
           @error="imageFailed = true"
         />

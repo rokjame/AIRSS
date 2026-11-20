@@ -282,6 +282,10 @@ class Scheduler:
         now = time.monotonic()
         if self._last_cleanup and now - self._last_cleanup < CLEANUP_INTERVAL_SECONDS:
             return
+        # 上一轮还在跑（VACUUM 在大库上可能超过一小时）时不再起一轮：
+        # 两个清理任务会争同一把写锁，而且第二个的 DELETE 看不到第一个的成果。
+        if self._cleanup_task is not None and not self._cleanup_task.done():
+            return
         self._last_cleanup = now
         task = asyncio.create_task(self._run_cleanup(), name="airss-cleanup")
         self._cleanup_task = task
@@ -377,13 +381,15 @@ class Scheduler:
 
         与数据库清理共用同一个每小时节拍：两者都是"删磁盘上的旧东西"，
         没必要各养一个定时器；分开 try 是为了数据库清理失败时图片仍会被回收。
+
+        开关关掉后仍然要回收：此时 `proxy_media` 会直接 404，磁盘上的文件
+        再也不会被读到；如果这里跟着一起跳过，那批文件就会永远占着几百 MB
+        直到用户手动删目录。按同样的过期规则清理即可，反正是没人再用的东西。
         """
         if self.data_dir is None:
             return
         try:
             config = await feed_media.load_config(self.db)
-            if not config.enabled:
-                return
             root = feed_media.cache_root(self.data_dir)
             freed = await feed_media.prune(
                 root,

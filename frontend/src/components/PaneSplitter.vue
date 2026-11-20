@@ -28,6 +28,12 @@ const isLocalDragging = ref(false)
 let startX = 0
 let initialWidth = 0
 
+function currentWidth(): number {
+  if (props.side === 'left') return ui.leftWidth
+  if (props.side === 'list') return ui.listWidth
+  return ui.rightWidth
+}
+
 function onPointerDown(e: PointerEvent): void {
   // 只响应鼠标左键或触控
   if (e.button !== 0 && e.pointerType === 'mouse') return
@@ -42,16 +48,11 @@ function onPointerDown(e: PointerEvent): void {
   }
 
   isLocalDragging.value = true
-  ui.isDragging = true
   startX = e.clientX
-
-  if (props.side === 'left') {
-    initialWidth = ui.leftWidth
-  } else if (props.side === 'list') {
-    initialWidth = ui.listWidth
-  } else if (props.side === 'right') {
-    initialWidth = ui.rightWidth
-  }
+  initialWidth = currentWidth()
+  // 拖拽期间只改 store 的瞬态宽度，松手才落盘 localStorage：
+  // 每次 pointermove 都写盘会在低端机上明显掉帧
+  ui.beginResize(props.side, initialWidth)
 
   document.body.style.cursor = 'col-resize'
   document.body.style.userSelect = 'none'
@@ -64,20 +65,17 @@ function onPointerMove(e: PointerEvent): void {
 
   // 上限交给 store：它知道窗口宽度和另两栏现在占了多少，
   // 在这里再夹一次会因为拿到的是栏位自身的宽度而算错。
-  if (props.side === 'left') {
-    ui.setLeftWidth(initialWidth + delta)
-  } else if (props.side === 'list') {
-    ui.setListWidth(initialWidth + delta)
-  } else if (props.side === 'right') {
+  if (props.side === 'right') {
     // 右栏是从右向左伸展，向左拉（delta < 0）为增大宽度
-    ui.setRightWidth(initialWidth - delta)
+    ui.updateResize('right', initialWidth - delta)
+    return
   }
+  ui.updateResize(props.side, initialWidth + delta)
 }
 
 function onPointerUp(e: PointerEvent): void {
   if (!isLocalDragging.value) return
   isLocalDragging.value = false
-  ui.isDragging = false
 
   const target = e.currentTarget as HTMLElement
   if (target && target.releasePointerCapture) {
@@ -87,6 +85,8 @@ function onPointerUp(e: PointerEvent): void {
       // ignore
     }
   }
+
+  ui.endResize()
 
   document.body.style.cursor = ''
   document.body.style.userSelect = ''

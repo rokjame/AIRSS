@@ -94,6 +94,22 @@ export const useUiStore = defineStore('ui', () => {
   /** 当前是否正在拖拽调整列宽（用于全局禁用 CSS transition，消除拖拽迟滞） */
   const isDragging = ref(false)
 
+  /**
+   * 拖拽过程中的瞬时宽度。
+   *
+   * 拖拽时每秒会来几十次 pointermove。若每次都改 want*，下面的 watch 就会
+   * 同步序列化并写几十次 localStorage——这是主线程上的同步 IO，低端机上
+   * 拖起来会一顿一顿的。所以拖拽期间只更新这份瞬态值，松手时由
+   * commitWidths() 一次性落盘。预算夹取仍然只在 layout 里做一次。
+   */
+  const resizing = ref<{ side: 'left' | 'list' | 'right'; width: number } | null>(null)
+
+  /** 正在拖的那一栏用瞬态值，其余用持久化的意愿值 */
+  function desired(side: 'left' | 'list' | 'right', want: number): number {
+    const active = resizing.value
+    return active && active.side === side ? active.width : want
+  }
+
   /** 抽屉只在窄屏生效；宽屏下左栏是常驻栏 */
   const drawerOpen = ref(false)
   /** 手机上助手降级为右侧滑入全屏页 */
@@ -125,18 +141,18 @@ export const useUiStore = defineStore('ui', () => {
     const rightCeil = Math.max(RIGHT_MIN, Math.min(RIGHT_MAX, vw - LEFT_MIN - midFloor))
     const right = rightCollapsed.value
       ? 0
-      : clampWidth(wantRight.value, RIGHT_MIN, rightCeil, FALLBACK.right)
+      : clampWidth(desired('right', wantRight.value), RIGHT_MIN, rightCeil, FALLBACK.right)
 
     const leftCeil = Math.max(LEFT_MIN, Math.min(LEFT_MAX, vw - right - midFloor))
     const left = leftCollapsed.value
       ? COLLAPSED_LEFT
-      : clampWidth(wantLeft.value, LEFT_MIN, leftCeil, FALLBACK.left)
+      : clampWidth(desired('left', wantLeft.value), LEFT_MIN, leftCeil, FALLBACK.left)
 
     const listCeil = Math.max(
       LIST_MIN,
       Math.min(LIST_MAX, vw - left - right - (readerOpen.value ? READER_MIN : 0)),
     )
-    const list = clampWidth(wantList.value, LIST_MIN, listCeil, FALLBACK.list)
+    const list = clampWidth(desired('list', wantList.value), LIST_MIN, listCeil, FALLBACK.list)
 
     return { left, right, list }
   })
@@ -191,6 +207,43 @@ export const useUiStore = defineStore('ui', () => {
     wantRight.value = clampWidth(width, RIGHT_MIN, RIGHT_MAX, FALLBACK.right)
   }
 
+  const RANGES: Record<'left' | 'list' | 'right', [number, number, number]> = {
+    left: [LEFT_MIN, LEFT_MAX, FALLBACK.left],
+    list: [LIST_MIN, LIST_MAX, FALLBACK.list],
+    right: [RIGHT_MIN, RIGHT_MAX, FALLBACK.right],
+  }
+
+  /** 按下手柄：把当前宽度当起点，进入拖拽（此时还不写盘） */
+  function beginResize(side: 'left' | 'list' | 'right', width: number): void {
+    const [min, max, fallback] = RANGES[side]
+    isDragging.value = true
+    resizing.value = { side, width: clampWidth(width, min, max, fallback) }
+  }
+
+  /** 拖拽中：只更新瞬态宽度，让 layout 立刻反映出来 */
+  function updateResize(side: 'left' | 'list' | 'right', width: number): void {
+    const active = resizing.value
+    if (!active || active.side !== side) return
+    const [min, max, fallback] = RANGES[side]
+    active.width = clampWidth(width, min, max, fallback)
+  }
+
+  /**
+   * 松手：把瞬态宽度落成持久化的意愿值。
+   *
+   * 必须先赋 want* 再清 resizing——反过来的话 layout 会先回落到旧值，
+   * 视觉上闪一下再跳到新宽度。
+   */
+  function endResize(): void {
+    const active = resizing.value
+    if (!active) return
+    if (active.side === 'left') wantLeft.value = active.width
+    else if (active.side === 'list') wantList.value = active.width
+    else wantRight.value = active.width
+    resizing.value = null
+    isDragging.value = false
+  }
+
   /** 阅读页开合正文时中栏的宽度预算会变 */
   function setReaderOpen(open: boolean): void {
     readerOpen.value = open
@@ -242,6 +295,9 @@ export const useUiStore = defineStore('ui', () => {
     setLeftWidth,
     setListWidth,
     setRightWidth,
+    beginResize,
+    updateResize,
+    endResize,
     setReaderOpen,
     resetWidth,
   }

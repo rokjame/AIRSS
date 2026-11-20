@@ -5,7 +5,7 @@
  * 桌面端为流体分栏架构，列表与正文并排展示；
  * 移动端为丝滑层级推入切换，由 `ui.mobileReading` 与历史记录状态无缝托管。
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   MenuOutlined,
@@ -33,6 +33,7 @@ import { useSettingsStore } from '@/stores/settings'
 import { useUiStore } from '@/stores/ui'
 import { convertText } from '@/utils/chinese'
 import { isLikelyExcerpt } from '@/utils/content'
+import { readProgress, saveProgress } from '@/utils/readingProgress'
 
 const props = defineProps<{ filter: Filter; articleId?: number }>()
 
@@ -47,6 +48,7 @@ const openArticle = ref<Article | null>(null)
 const content = ref<ArticleContent | null>(null)
 const contentLoading = ref(false)
 const fetchingArticleId = ref<number | null>(null)
+const readerScroll = ref<HTMLElement | null>(null)
 const fetchingFullContent = computed(
   () => fetchingArticleId.value !== null && fetchingArticleId.value === openArticle.value?.id,
 )
@@ -74,6 +76,14 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onReaderKeydown)
+  if (saveTimer) {
+    clearTimeout(saveTimer)
+    saveTimer = null
+  }
+  // 关掉页面也要记住读到哪儿，不能只依赖翻篇那一刻
+  if (openArticle.value && scrollRatio.value != null) {
+    saveProgress(openArticle.value.id, scrollRatio.value)
+  }
   feeds.openArticleId = null
   ui.setReaderOpen(false)
 })
@@ -105,6 +115,145 @@ watch(
     feeds.openArticleId = null
     openArticle.value = null
     content.value = null
+  },
+)
+
+/**
+ * 当前读到的比例（0~1）。
+ *
+ * null 表示「这篇还没量过」——正文可能还在路上。翻篇时据此决定要不要
+ * 覆盖上一篇的记录：没量过就干脆不动，免得把好好的记录写成「读到开头」。
+ */
+const scrollRatio = ref<number | null>(null)
+/** 正在按记忆恢复位置。这期间容器自己派发的 scroll 不能当成「用户读到这儿」。 */
+let restoreUntil = 0
+/** 需要恢复到的位置：文章 + 比例。等内容渲染完才有足够高度可滚。 */
+let pendingRestore: { id: number; ratio: number } | null = null
+/** 滚动落盘的节流计时器 */
+let saveTimer: ReturnType<typeof setTimeout> | null = null
+
+/**
+ * 记下当前这篇读到哪儿。
+ *
+ * 比例按「可滚动高度」算，不是按总高度：容器底部最后那屏内容滚到顶时
+ * scrollTop 就停住了，拿 scrollHeight 做分母会让每篇都差一屏。
+ *
+ * 滚动事件一秒几十次，每次都写 localStorage 就是主线程上的同步 IO。
+ * 所以内存里的比例实时更新（翻篇、卸载时用它落盘），落盘本身节流。
+ */
+function captureProgress(): void {
+  if (Date.now() < restoreUntil) return
+  const el = readerScroll.value
+  const id = openArticle.value?.id
+  if (!el || id == null) return
+  const span = el.scrollHeight - el.clientHeight
+  if (span <= 0) return
+  scrollRatio.value = el.scrollTop / span
+  if (saveTimer) return
+  saveTimer = setTimeout(() => {
+    saveTimer = null
+    const currentId = openArticle.value?.id
+    if (currentId != null && scrollRatio.value != null) {
+      saveProgress(currentId, scrollRatio.value)
+    }
+  }, 800)
+}
+
+/**
+ * 把容器滚到记忆里的位置。
+ *
+ * 要反复试而不是滚一次就完：正文刚插入时高度只有骨架那么高，图片又是异步
+ * 解码的，第一帧的 scrollHeight 往往比最终高度矮一截——按比例算出来的像素
+ * 位置会明显偏上。所以每隔一小段重量一次，直到高度不再变化为止。
+ *
+ * 用 setTimeout 而不是 requestAnimationFrame：后台标签页、无头浏览器里
+ * rAF 会被节流甚至完全不派发，恢复就再也不会发生。
+ */
+let restoreToken = 0
+
+function applyPendingRestore(): void {
+  const pending = pendingRestore
+  const el = readerScroll.value
+  if (!pending || !el || openArticle.value?.id !== pending.id) return
+
+  restoreToken += 1
+  const token = restoreToken
+  let lastSpan = 0
+  let attempts = 0
+  const MAX_ATTEMPTS = 40 // 40 × 80ms ≈ 3.2s，够慢网络下把正文和图片都装进来
+
+  const attempt = (): void => {
+    if (token !== restoreToken) return // 被新的恢复取代了
+    if (!pendingRestore || pendingRestore.id !== pending.id) return
+    const node = readerScroll.value
+    if (!node || openArticle.value?.id !== pending.id) return
+
+    attempts += 1
+    const span = node.scrollHeight - node.clientHeight
+    if (span > 0) {
+      node.scrollTop = pending.ratio * span
+      scrollRatio.value = pending.ratio
+      restoreUntil = Date.now() + 500
+      // 高度还没定下来（还在长），下一拍再对一次
+      if (span !== lastSpan && attempts < MAX_ATTEMPTS) {
+        lastSpan = span
+        window.setTimeout(attempt, 80)
+        return
+      }
+    } else if (attempts < MAX_ATTEMPTS) {
+      window.setTimeout(attempt, 80)
+      return
+    }
+    if (pendingRestore?.id === pending.id) pendingRestore = null
+  }
+  attempt()
+}
+
+/**
+ * 换一篇：先把上一篇读到哪儿记下来，再看这一篇有没有旧位置。
+ *
+ * 正文容器是同一个 div，Vue 只替换里面的内容，滚动位置会留在上一篇读到
+ * 的地方——按 J 翻篇后正文从中段开始，看起来像丢了开头。所以没有旧位置的
+ * 文章一律回到顶部；有旧位置的恢复过去，这期间的滚动不能反过来覆盖记忆。
+ */
+watch(
+  () => openArticle.value?.id,
+  (next, prev) => {
+    if (saveTimer) {
+      clearTimeout(saveTimer)
+      saveTimer = null
+    }
+    // 上一篇量过才落盘：没量过说明它没渲染出高度，写进去只会是假的「读到开头」
+    if (prev != null && scrollRatio.value != null) {
+      saveProgress(prev, scrollRatio.value)
+    }
+    scrollRatio.value = null
+    restoreUntil = 0
+    pendingRestore = next == null ? null : { id: next, ratio: readProgress(next) ?? 0 }
+    void nextTick(() => {
+      if (pendingRestore && pendingRestore.ratio === 0) {
+        pendingRestore = null
+        if (readerScroll.value) readerScroll.value.scrollTop = 0
+        return
+      }
+      applyPendingRestore()
+    })
+  },
+)
+
+/**
+ * 内容到货后再恢复一次。
+ *
+ * 换篇时正文还在路上，容器里只有骨架或旧高度，按比例算出来的位置会落在
+ * 半路。等 content 变了再试，那时高度才对得上。
+ */
+watch(
+  () => content.value,
+  () => {
+    if (!pendingRestore) return
+    void nextTick(() => {
+      requestAnimationFrame(() => applyPendingRestore())
+    })
   },
 )
 
@@ -150,13 +299,17 @@ async function open(target: Article | number): Promise<void> {
     }
   } catch (exc) {
     if (exc instanceof ApiError && exc.status === 401) return
+    const reason = exc instanceof ApiError ? exc.message : '网络错误'
+    // 不要把这个错误拼成 HTML 塞进 content.html：ArticleReader 用 v-html 渲染
+    // 正文，任何来自响应体的字符串都会当成标记执行。错误交给 error 字段，
+    // 由空状态那块以文本方式显示。
     content.value = {
       available: false,
-      html: `<p class="italic text-slate-500">无法加载文章正文：${exc instanceof ApiError ? exc.message : '网络错误'}</p>`,
+      html: '',
       text: '',
       source: 'error',
       fetched_at: '',
-      error: exc instanceof ApiError ? exc.message : '网络错误',
+      error: `无法加载文章正文：${reason}`,
     }
   } finally {
     contentLoading.value = false
@@ -279,23 +432,98 @@ function goNext(): void {
 const KEY_STEP: Record<string, 1 | -1> = { j: 1, k: -1 }
 
 /**
- * 键盘上下篇。
+ * 单键操作。
+ *
+ * 取自 fluent-reader：读完一篇后手不离键盘就能收藏、隐藏、开原文。
+ * 这里比它多一个 `t`（稍后读），因为稍后读是 AIRSS 的一等状态；
+ * 它用 `s` 收藏、`h` 隐藏、`b` 开原文——键位沿用，肌肉记忆能带过来。
+ */
+const KEY_ACTIONS: Record<string, (article: Article) => void> = {
+  m: (article) => void toggleRead(article),
+  s: (article) => void toggleFavorite(article),
+  t: (article) => void toggleReadLater(article),
+  h: (article) => void hideArticle(article),
+  b: (article) => {
+    if (article.url) window.open(article.url, '_blank', 'noopener,noreferrer')
+  },
+}
+
+async function toggleRead(article: Article): Promise<void> {
+  try {
+    await feeds.markRead(article, !article.is_read)
+  } catch (exc) {
+    message.error(exc instanceof ApiError ? exc.message : '操作失败')
+  }
+}
+
+async function toggleFavorite(article: Article): Promise<void> {
+  try {
+    await feeds.toggleFavorite(article)
+  } catch (exc) {
+    message.error(exc instanceof ApiError ? exc.message : '操作失败')
+  }
+}
+
+async function toggleReadLater(article: Article): Promise<void> {
+  try {
+    await feeds.toggleReadLater(article)
+  } catch (exc) {
+    message.error(exc instanceof ApiError ? exc.message : '操作失败')
+  }
+}
+
+/**
+ * 隐藏后就地从列表里拿掉了，正文还开着会读一篇用户已经说「不看了」的文章。
+ * 所以隐藏成功紧接着往下翻一篇（没有下一篇就退回列表）。
+ *
+ * 目标必须在 hide 之前算：hide 把这篇文章从列表里摘掉之后，currentIndex
+ * 找不到它（返回 -1），那时再调 navigateBy 会直接返回，页面停在原地。
+ */
+async function hideArticle(article: Article): Promise<void> {
+  const index = currentIndex.value
+  const target =
+    index >= 0
+      ? (filteredArticles.value[index + 1] ?? filteredArticles.value[index - 1] ?? null)
+      : null
+  try {
+    await feeds.hide(article)
+  } catch (exc) {
+    message.error(exc instanceof ApiError ? exc.message : '操作失败')
+    return
+  }
+  if (target) await open(target)
+  else back()
+}
+
+/**
+ * 键盘上下篇与单键操作。
  *
  * 只在正文打开、焦点不在输入控件里时生效——用户在搜索框里敲 j，
  * 想打的是字母而不是翻页。Ctrl/Meta/Alt 组合一律放行，别抢浏览器快捷键。
  */
 function onReaderKeydown(event: KeyboardEvent): void {
   if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
-  if (!openArticle.value) return
-  const step = KEY_STEP[event.key.toLowerCase()]
-  if (step === undefined) return
+  const article = openArticle.value
+  if (!article) return
+  const key = event.key.toLowerCase()
   const target = event.target as HTMLElement | null
   if (target) {
     const tag = target.tagName
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return
   }
-  event.preventDefault()
-  void navigateBy(step)
+
+  const step = KEY_STEP[key]
+  if (step !== undefined) {
+    event.preventDefault()
+    void navigateBy(step)
+    return
+  }
+
+  const action = KEY_ACTIONS[key]
+  if (action) {
+    event.preventDefault()
+    action(article)
+  }
 }
 
 async function handleFetchFullContent(silent: boolean = false): Promise<void> {
@@ -707,6 +935,31 @@ function toggleAssistant(): void {
           </div>
         </div>
 
+        <!-- 标签筛选态：只在按标签筛时出现，否则白占一行高度 -->
+        <div
+          v-if="feeds.tag"
+          class="flex items-center gap-2 px-3 py-1.5 border-b border-[var(--border-subtle)]/70 bg-[color-mix(in_srgb,var(--primary-color)_6%,var(--bg-surface))] shrink-0"
+          data-testid="tag-filter-bar"
+        >
+          <span class="shrink-0 text-[11px] text-[var(--text-muted)]">标签</span>
+          <span
+            class="min-w-0 truncate rounded px-1.5 py-0.5 text-[11px] font-semibold bg-[color-mix(in_srgb,var(--primary-color)_16%,transparent)] text-[var(--primary-color)]"
+            :title="feeds.tag"
+          >
+            {{ feeds.tag }}
+          </span>
+          <span class="shrink-0 text-[11px] text-[var(--text-muted)]">{{ feeds.articles.length }} 篇</span>
+          <button
+            type="button"
+            class="ml-auto shrink-0 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--primary-color)] hover:bg-[var(--primary-color)]/8 transition-colors cursor-pointer"
+            data-testid="clear-tag-filter"
+            @click="feeds.setView({ tag: '' })"
+          >
+            <CloseOutlined class="text-[10px]" />
+            清除
+          </button>
+        </div>
+
         <!-- 搜索输入行：默认收起，避免常驻挤占列表高度 -->
         <div
           v-if="searchOpen"
@@ -790,10 +1043,16 @@ function toggleAssistant(): void {
             @fetch-full-content="() => handleFetchFullContent(false)"
             @previous="goPrevious"
             @next="goNext"
+            @hide="() => openArticle && hideArticle(openArticle)"
           />
 
           <!-- 滚动正文内容 -->
-          <div class="min-h-0 flex-1 overflow-y-auto">
+          <div
+            ref="readerScroll"
+            class="min-h-0 flex-1 overflow-y-auto"
+            data-testid="reader-scroll"
+            @scroll.passive="captureProgress"
+          >
             <ArticleReader
               :article="openArticle"
               :content="content"
@@ -880,9 +1139,11 @@ function toggleAssistant(): void {
           </div>
 
           <!-- 底部提示胶囊 (Floating Prompt Bar) -->
-          <div class="mt-8 flex items-center gap-2 px-4 py-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-raised)] shadow-xs text-xs text-[var(--text-muted)]">
+          <div class="mt-8 flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 px-4 py-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-raised)] shadow-xs text-xs text-[var(--text-muted)]">
             <span class="size-2 rounded-full bg-emerald-500 animate-pulse" />
-            <span>快捷键提示：使用 <kbd class="px-1.5 py-0.5 text-[10px] font-mono rounded bg-[var(--bg-surface-sunken)] border border-[var(--border-subtle)]">Ctrl + J</kbd> 随时唤起 AI 伴读</span>
+            <span>快捷键：<kbd class="px-1.5 py-0.5 text-[10px] font-mono rounded bg-[var(--bg-surface-sunken)] border border-[var(--border-subtle)]">Ctrl + J</kbd> 唤起 AI 伴读</span>
+            <span class="text-[var(--border-subtle)]">·</span>
+            <span><kbd class="px-1.5 py-0.5 text-[10px] font-mono rounded bg-[var(--bg-surface-sunken)] border border-[var(--border-subtle)]">J</kbd> / <kbd class="px-1.5 py-0.5 text-[10px] font-mono rounded bg-[var(--bg-surface-sunken)] border border-[var(--border-subtle)]">K</kbd> 翻篇，<kbd class="px-1.5 py-0.5 text-[10px] font-mono rounded bg-[var(--bg-surface-sunken)] border border-[var(--border-subtle)]">S</kbd> 收藏，<kbd class="px-1.5 py-0.5 text-[10px] font-mono rounded bg-[var(--bg-surface-sunken)] border border-[var(--border-subtle)]">H</kbd> 隐藏</span>
           </div>
         </div>
       </section>

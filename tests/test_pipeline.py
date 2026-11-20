@@ -755,3 +755,75 @@ async def test_reindex_is_admin_only(client: httpx.AsyncClient) -> None:
         "/api/auth/register", json={"email": "member@example.com", "password": STRONG}
     )
     assert (await client.post("/api/admin/ai/reindex")).status_code == 403
+
+
+# ---- 上游故障时的短路 ----
+
+
+@pytest.mark.asyncio
+async def test_enrich_stops_after_consecutive_failures(client: httpx.AsyncClient) -> None:
+    """上游连不上时不该把整批都试一遍——每篇都会等一个超时。"""
+    await login_admin(client)
+    seed_articles(client, [f"文章 {i}" for i in range(10)])
+    cfg = await enable_ai(client, tagging=True)
+
+    class BoomService:
+        calls = 0
+
+        async def run(self, **kwargs: Any) -> Any:
+            BoomService.calls += 1
+            raise ProviderError("无法连接 AI 服务：All connection attempts failed")
+
+    result = await enrich.enrich_pending(
+        db_of(client),
+        config=cfg,
+        service=BoomService(),
+        now=clock_of(client).now(),
+        limit=10,
+    )
+
+    assert result.processed == 0
+    assert result.failed == enrich.ENRICH_MAX_CONSECUTIVE_FAILURES
+    assert BoomService.calls == enrich.ENRICH_MAX_CONSECUTIVE_FAILURES
+
+
+@pytest.mark.asyncio
+async def test_translate_stops_after_consecutive_failures(client: httpx.AsyncClient) -> None:
+    """标题翻译同理：连续三次失败就收工，不把剩下的一次性烧完。"""
+    await login_admin(client)
+    seed_articles(client, [f"English Title {i}" for i in range(10)])
+    cfg = await enable_ai(client, auto_translate=True, target_language="简体中文")
+
+    class BoomService:
+        calls = 0
+        config = cfg
+
+        @property
+        def configured(self) -> bool:
+            return True
+
+        async def run(self, **kwargs: Any) -> Any:
+            BoomService.calls += 1
+            raise ProviderError("无法连接 AI 服务：All connection attempts failed")
+
+    result = await ai_titles.translate_pending(
+        db_of(client), service=BoomService(), lang="简体中文", limit=10
+    )
+
+    assert result.translated == 0
+    assert result.failed == ai_titles.TITLE_MAX_CONSECUTIVE_FAILURES
+    assert BoomService.calls == ai_titles.TITLE_MAX_CONSECUTIVE_FAILURES
+
+
+@pytest.mark.asyncio
+async def test_provider_error_is_an_ai_error() -> None:
+    """`ProviderError` 必须挂在 `AiError` 之下。
+
+    否则上层的 `except AiError` 抓不到上游故障，只能落到 `except Exception`
+    打整段 traceback——上游掉线是可预期的降级场景，不该按代码缺陷报。
+    """
+    from airss.ai.service import AiError
+    from airss.ai.usage import BudgetExceeded
+
+    assert issubclass(ProviderError, AiError)
+    assert issubclass(BudgetExceeded, AiError)

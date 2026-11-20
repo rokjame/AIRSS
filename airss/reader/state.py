@@ -50,10 +50,11 @@ def _upsert_state_sync(
         raise ValueError(f"未知的状态字段：{sorted(unknown)}")
 
     before = conn.execute(
-        "SELECT is_read FROM user_article_state WHERE user_id = ? AND article_id = ?",
+        "SELECT is_read, is_hidden FROM user_article_state WHERE user_id = ? AND article_id = ?",
         (user_id, article_id),
     ).fetchone()
     was_read = bool(before["is_read"]) if before else False
+    was_hidden = bool(before["is_hidden"]) if before else False
 
     columns = list(changes)
     # DO UPDATE 里用 excluded.* 而不是再绑一次参数——占位符数量对不上时
@@ -72,14 +73,17 @@ def _upsert_state_sync(
         (user_id, article_id, *values, now_iso),
     )
 
-    now_read = changes.get("is_read", was_read)
-    delta = 0
-    if now_read and not was_read:
-        delta = -1
-    elif was_read and not now_read:
-        delta = 1
+    now_read = bool(changes.get("is_read", was_read))
+    now_hidden = bool(changes.get("is_hidden", was_hidden))
+    # 未读的定义是「既没读、也没隐藏」——与 recompute_unread 和规则引擎
+    # （`airss/reader/rules.py` 的 `was_unread = not (was_read or was_hidden)`）
+    # 保持一致。只盯 is_read 会让「隐藏一篇未读文章」时角标不减，
+    # 而每天的 recompute_unread 又会把它修正回去，于是界面上角标忽高忽低。
+    was_unread = not (was_read or was_hidden)
+    now_unread = not (now_read or now_hidden)
+    delta = int(now_unread) - int(was_unread)
 
-    if delta == -1:
+    if now_read and not was_read:
         # 只在这里记阅读事件：这条路径是用户主动点出来的。
         # 规则引擎走自己的 _write_states_sync，那里不记——规则把 200 篇
         # 自动标成已读不等于用户读了 200 篇，记进去会让统计彻底失真。
@@ -180,7 +184,8 @@ def _mark_all_read_sync(
         WHERE a.feed_id IN ({placeholders})
           AND NOT EXISTS (
             SELECT 1 FROM user_article_state s
-            WHERE s.user_id = ? AND s.article_id = a.id AND s.is_read = 1
+            WHERE s.user_id = ? AND s.article_id = a.id
+              AND (s.is_read = 1 OR s.is_hidden = 1)
           ){bound_clause}
         """,
         (*feed_ids, user_id, *bound_params),

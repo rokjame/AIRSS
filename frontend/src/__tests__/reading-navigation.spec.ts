@@ -329,7 +329,7 @@ describe('ArticleList 卡片排版与空间利用率优化', () => {
     const img = cover.find('img')
     expect(img.attributes('src')).toBe('https://images.example.com/cover.jpg')
     expect(img.attributes('loading')).toBe('lazy')
-    expect(img.attributes('referrerpolicy')).toBe('no-referrer')
+    expect(img.attributes('referrerpolicy')).toBe('strict-origin-when-cross-origin')
 
     // 2. 无图片
     const cardWithoutImage = wrapper.get('[data-testid="article-row-202"]')
@@ -341,7 +341,7 @@ describe('ArticleList 卡片排版与空间利用率优化', () => {
     expect(fallbackCover.exists()).toBe(true)
     const fallbackImg = fallbackCover.find('img')
     expect(fallbackImg.attributes('src')).toBe('https://images.example.com/summary-fallback.png')
-    expect(fallbackImg.attributes('referrerpolicy')).toBe('no-referrer')
+    expect(fallbackImg.attributes('referrerpolicy')).toBe('strict-origin-when-cross-origin')
 
     // 4. 触发图片加载失败事件后静默熔断隐藏
     await img.trigger('error')

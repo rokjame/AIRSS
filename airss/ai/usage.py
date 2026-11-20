@@ -15,7 +15,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from airss.ai.types import BACKGROUND_FEATURES, Usage, estimate_tokens
+from airss.ai.types import BACKGROUND_FEATURES, AiError, Usage, estimate_tokens
 from airss.store.clock import to_iso
 from airss.store.db import Database
 
@@ -43,8 +43,12 @@ _MICROS_PER_MTOKEN: dict[str, tuple[int, int]] = {
 UNKNOWN_PRICE: tuple[int, int] = (3_000_000, 15_000_000)
 
 
-class BudgetExceeded(RuntimeError):
-    """预算不够。message 直接展示给用户。"""
+class BudgetExceeded(AiError):
+    """预算不够。message 直接展示给用户。
+
+    归到 `AiError` 之下：预算耗尽是正常运维状态，后台管线该按"暂停"处理，
+    而不是当成代码缺陷打印 traceback。
+    """
 
     def __init__(self, message: str, *, spent_micros: int, limit_micros: int) -> None:
         super().__init__(message)

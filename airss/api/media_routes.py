@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
 from airss.auth.http import AdminUser, CurrentUser
-from airss.feed import media
+from airss.feed import media, video
 from airss.feed.ssrf import SSRFError
 from airss.store.db import Database
 
@@ -48,6 +48,13 @@ class MediaStatsResponse(BaseModel):
 
 class PruneResponse(BaseModel):
     freed_bytes: int
+
+
+class VideoStreamResponse(BaseModel):
+    available: bool = False
+    kind: str | None = None
+    src: str | None = None
+    poster: str | None = None
 
 
 def _db(request: Request) -> Database:
@@ -144,4 +151,23 @@ async def proxy_media(
             "Cache-Control": f"public, max-age={min(config.max_age_seconds, 86400)}",
             "X-Content-Type-Options": "nosniff",
         },
+    )
+
+
+@router.get("/video")
+async def resolve_video(
+    request: Request,
+    user: CurrentUser,
+    src: str = Query(min_length=1, max_length=2048),
+) -> VideoStreamResponse:
+    """把「需要跑 JS 才能播」的嵌入页换成浏览器能直接播的流。
+
+    返回的地址带签名（有效期约一天），前端**不要**把它写进数据库或日志，
+    过期后重新调本端点即可；服务端自己也只在内存里缓存半小时。
+    """
+    stream = await video.resolve(src)
+    if stream is None:
+        return VideoStreamResponse()
+    return VideoStreamResponse(
+        available=True, kind=stream.kind, src=stream.src, poster=stream.poster
     )

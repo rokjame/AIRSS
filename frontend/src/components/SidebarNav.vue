@@ -20,9 +20,12 @@ import {
   LogoutOutlined,
   MenuFoldOutlined,
   MenuUnfoldOutlined,
+  StarOutlined,
+  ClockCircleOutlined,
+  InboxOutlined,
 } from '@ant-design/icons-vue'
 
-import { useFeedStore } from '@/stores/feed'
+import { useFeedStore, type Filter } from '@/stores/feed'
 import { useSessionStore } from '@/stores/session'
 import { useUiStore } from '@/stores/ui'
 import AppBrandLogo from '@/components/illustrations/AppBrandLogo.vue'
@@ -48,8 +51,24 @@ const expanded = ref<Set<string>>(new Set())
 const nav = [
   { name: 'home', label: '今日主页', icon: CompassOutlined, badge: false, path: '/home' },
   { name: 'unread', label: '未读文章', icon: ReadOutlined, badge: true, path: '/unread' },
+  { name: 'all', label: '全部文章', icon: InboxOutlined, badge: false, path: '/all' },
+  { name: 'favorites', label: '收藏', icon: StarOutlined, badge: false, path: '/favorites' },
+  { name: 'read-later', label: '稍后读', icon: ClockCircleOutlined, badge: false, path: '/read-later' },
   { name: 'stats', label: '阅读统计', icon: BarChartOutlined, badge: false, path: '/stats' },
 ]
+
+/**
+ * 每个导航项对应的 filter。
+ *
+ * 收藏 / 稍后读 / 全部原先只能从列表头的四段筛选条进入，用户得先随便点开
+ * 一个列表才找得到。这三个是日常高频入口，必须能一步到达。
+ */
+const navFilter: Record<string, Filter> = {
+  unread: 'unread',
+  all: 'all',
+  favorites: 'favorite',
+  'read-later': 'read_later',
+}
 
 /** 规范化构建 1~5 级订阅多级树与统计 */
 const subTree = computed(() => {
@@ -67,8 +86,9 @@ function isNavActive(item: (typeof nav)[number]): boolean {
   if (item.name === 'home') {
     return route.name === 'home'
   }
-  if (item.name === 'unread') {
-    return ['unread', 'all', 'favorites', 'read-later', 'article'].includes(String(route.name))
+  // 文章详情页沿用进入前那一档筛选（route 记不住它，只能看 store）
+  if (route.name === 'article') {
+    return navFilter[item.name] === feeds.filter
   }
   return route.name === item.name
 }
@@ -81,14 +101,17 @@ async function handleNavClick(item: (typeof nav)[number]): Promise<void> {
     }
     return
   }
-  if (item.name === 'unread') {
-    await feeds.setView({ scope: 'all', feedId: null, category: '', filter: 'unread' })
-    if (route.name !== 'unread') {
-      await router.push(item.path)
-    }
+  if (item.name === 'stats') {
+    await router.push(item.path)
     return
   }
-  await router.push(item.path)
+  const filter = navFilter[item.name]
+  if (filter) {
+    await feeds.setView({ scope: 'all', feedId: null, category: '', filter, tag: '' })
+  }
+  if (route.name !== item.name) {
+    await router.push(item.path)
+  }
 }
 
 async function pickAll(): Promise<void> {
@@ -279,12 +302,16 @@ onMounted(async () => {
 
     <!-- 底部：现代用户账户浮动卡片与模块入口 -->
     <div class="shrink-0 p-2.5 border-t border-[var(--border-subtle)]">
-      <!-- 快捷次级操作入口：收纳订阅管理、AI 智库与通知中心，不再占用主导航主视线 -->
+      <!--
+        快捷次级操作入口：收纳订阅管理、AI 智库与通知中心，不再占用主导航主视线。
+        图标在上、文字在下竖排：三格各约 56~66px 宽，横排时图标 + gap 之后只剩
+        20 余 px，「订阅」「智库」会被 ellipsis 截掉（侧栏拖到 200px 时必然发生）。
+      -->
       <div v-if="!props.collapsed" class="grid grid-cols-3 gap-1.5 mb-2">
         <a-tooltip title="订阅源管理">
           <button
             type="button"
-            class="flex items-center justify-center gap-1.5 h-8 w-full rounded-xl px-1.5 text-xs font-medium border spring-transition cursor-pointer select-none"
+            class="flex h-13 w-full flex-col items-center justify-center gap-0.5 rounded-xl px-1 text-xs font-medium border spring-transition cursor-pointer select-none"
             :class="
               route.path === '/subscriptions'
                 ? 'text-[var(--primary-color)] font-semibold border-[var(--primary-color)]/40 bg-[var(--primary-color)]/10 shadow-xs'
@@ -295,14 +322,14 @@ onMounted(async () => {
             @click="navigateTo('/subscriptions')"
           >
             <BookOutlined class="text-xs shrink-0" />
-            <span class="truncate">订阅</span>
+            <span class="whitespace-nowrap">订阅</span>
           </button>
         </a-tooltip>
 
         <a-tooltip title="AI 智库工作台">
           <button
             type="button"
-            class="flex items-center justify-center gap-1.5 h-8 w-full rounded-xl px-1.5 text-xs font-medium border spring-transition cursor-pointer select-none"
+            class="flex h-13 w-full flex-col items-center justify-center gap-0.5 rounded-xl px-1 text-xs font-medium border spring-transition cursor-pointer select-none"
             :class="
               route.path === '/ai'
                 ? 'text-[var(--primary-color)] font-semibold border-[var(--primary-color)]/40 bg-[var(--primary-color)]/10 shadow-xs'
@@ -313,7 +340,7 @@ onMounted(async () => {
             @click="navigateTo('/ai')"
           >
             <AssistantSparkArt :size="13" class="shrink-0" />
-            <span class="truncate">智库</span>
+            <span class="whitespace-nowrap">智库</span>
           </button>
         </a-tooltip>
 

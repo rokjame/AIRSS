@@ -19,8 +19,10 @@ import socket
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-# 只允许这两个端口：Web 服务不该通过 22、6379、11211 这类端口访问，
+# 默认只放行这几个端口：Web 服务不该通过 22、6379、11211 这类端口访问，
 # 而这些端口正是内网探测最常打的目标。
+# 它针对的是「探测内网某台机器的服务」，因此只在禁止访问内网时才有意义；
+# 一旦设置了 AIRSS_ALLOW_PRIVATE_NETWORKS，白名单就自动失效（见 check_url）。
 ALLOWED_PORTS = frozenset({80, 443, 8080, 8443})
 
 # Clash / Mihomo / Sing-box 等代理客户端 Fake-IP / TUN 模式虚拟网段
@@ -82,6 +84,11 @@ class Target:
     resolved_ips: tuple[str, ...]
 
 
+def _flag(name: str, default: str = "0") -> bool:
+    """读布尔型环境变量。"""
+    return os.environ.get(name, default).strip().lower() in {"1", "true", "yes", "on"}
+
+
 def check_url(url: str, *, resolver: object = None) -> Target:
     """校验 URL 是否允许抓取。不允许时抛 SSRFError。"""
     parts = urlsplit(url)
@@ -97,8 +104,13 @@ def check_url(url: str, *, resolver: object = None) -> Target:
     if parts.username or parts.password:
         raise SSRFError("URL 不允许包含用户名或密码")
 
+    allow_private = _flag("AIRSS_ALLOW_PRIVATE_NETWORKS")
+
     port = parts.port or (443 if parts.scheme == "https" else 80)
-    if port not in ALLOWED_PORTS:
+    # 端口白名单防的是「扫内网某台机器的 22/6379/11211」。既然已经允许
+    # 访问内网，再卡端口就只是挡住自建服务（:3000、:5000、:8000 之类），
+    # 所以这种情况下让它失效；否则自建 RSS 服务永远订阅不上。
+    if not allow_private and port not in ALLOWED_PORTS:
         raise SSRFError(f"不允许访问端口 {port}，只允许 80、443、8080、8443")
 
     is_literal_ip = False
@@ -110,7 +122,6 @@ def check_url(url: str, *, resolver: object = None) -> Target:
 
     ips = _resolve(host, resolver)
     allow_fake_ip = os.environ.get("AIRSS_ALLOW_FAKE_IP", "1").strip().lower() not in {"0", "false", "no", "off"}
-    allow_private = os.environ.get("AIRSS_ALLOW_PRIVATE_NETWORKS", "0").strip().lower() in {"1", "true", "yes", "on"}
 
     for ip_text in ips:
         address = ipaddress.ip_address(ip_text)

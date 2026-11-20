@@ -24,10 +24,12 @@ import {
   CheckCircleOutlined,
   GlobalOutlined,
   ReadOutlined,
+  StopOutlined,
 } from '@ant-design/icons-vue'
-import { message, Tooltip as ATooltip } from 'ant-design-vue'
+import { message, Popover as APopover, Tooltip as ATooltip } from 'ant-design-vue'
 
 import { api, ApiError, type Article, type ArticleContent } from '@/api'
+import ReaderStylePanel from '@/components/ReaderStylePanel.vue'
 import { useAssistantStore } from '@/stores/assistant'
 import { useFeedStore } from '@/stores/feed'
 import { useSettingsStore } from '@/stores/settings'
@@ -50,6 +52,7 @@ const emit = defineEmits<{
   fetchFullContent: []
   previous: []
   next: []
+  hide: []
 }>()
 
 const feeds = useFeedStore()
@@ -102,6 +105,7 @@ const viewModeTitle = computed(() => {
 })
 
 const viewModeSwitching = ref(false)
+const stylePanelOpen = ref(false)
 
 async function toggleViewMode(): Promise<void> {
   if (viewModeSwitching.value) return
@@ -298,6 +302,14 @@ function copyText(val: string): void {
   message.success('已复制到剪贴板')
 }
 
+async function toggleRead(): Promise<void> {
+  try {
+    await feeds.markRead(props.article, !props.article.is_read)
+  } catch (err) {
+    message.error(err instanceof ApiError ? err.message : '操作失败')
+  }
+}
+
 watch(
   () => props.article.id,
   () => {
@@ -323,8 +335,13 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="@container border-b border-[var(--border-subtle)] bg-[var(--bg-surface-raised)]">
-    <!-- 沉浸式阅读器顶栏 (严格统一 56px / h-14 基准线) -->
-    <div class="flex h-14 items-center justify-between px-3 sm:px-4 gap-2">
+    <!--
+      沉浸式阅读器顶栏。
+      正文列宽度是用户拖出来的，420px 宽的列里十几个图标按钮一行放不下。
+      固定 h-14 会把最后一个按钮裁掉，所以改成 min-h-14 + 允许换行：窄列时
+      自动落成两行，一个按钮都不会丢。
+    -->
+    <div class="flex min-h-14 flex-wrap items-center justify-between gap-x-2 gap-y-1 px-3 py-1.5 sm:px-4">
       <!-- 左侧：返回按钮 (移动端) 或 作者信息 (桌面端) -->
       <div class="flex items-center gap-2 min-w-0">
         <a-tooltip title="返回列表">
@@ -377,14 +394,43 @@ onBeforeUnmount(() => {
             </button>
           </a-tooltip>
         </div>
+
+        <!--
+          阅读排版快捷面板。放在左侧这一组：右侧是 shrink-0 的固定按钮组，
+          塞进去会把最后一个按钮挤出可视区；左侧有 min-w-0 + 作者名截断，
+          多一个 28px 按钮只会让作者名早一点省略。
+        -->
+        <a-popover
+          v-model:open="stylePanelOpen"
+          trigger="click"
+          placement="bottomLeft"
+          :overlay-inner-style="{ padding: '14px', borderRadius: '14px' }"
+        >
+          <template #content>
+            <ReaderStylePanel />
+          </template>
+          <a-tooltip>
+            <template #title>排版（字号、行高、栏宽）</template>
+            <button
+              type="button"
+              class="flex size-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--text-primary)] active:scale-95 spring-transition cursor-pointer"
+              :class="stylePanelOpen ? 'bg-[var(--bg-surface-sunken)] text-[var(--text-primary)]' : ''"
+              aria-label="排版设置"
+              data-testid="action-style-panel"
+            >
+              <span class="text-[11px] font-semibold leading-none">Aa</span>
+            </button>
+          </a-tooltip>
+        </a-popover>
       </div>
 
       <!--
         右侧：操作按钮组。
-        用容器查询而不是视口断点——正文列宽度是用户拖出来的，和窗口宽度无关。
-        列窄时按钮退化为纯图标，列宽到 576px 以上才显示文字，永不折行也不会被裁。
+        用容器查询决定是否显示文字标签——正文列宽度是用户拖出来的，和视口宽度无关。
+        列窄到放不下一行时（@max-5xl）整组独占第二行，避免和作者名挤在同一行里
+        只塞进去三个按钮、剩下八个掉到下一行那种半吊子状态。
       -->
-      <div class="flex items-center gap-1 shrink-0">
+      <div class="flex flex-wrap items-center gap-1 @max-5xl:w-full">
         <!-- AI 摘要 -->
         <a-tooltip :title="summaryOpen ? '收起 AI 摘要' : '生成 AI 摘要'">
           <button
@@ -399,7 +445,7 @@ onBeforeUnmount(() => {
           >
             <LoadingOutlined v-if="summaryStreaming" />
             <FileTextOutlined v-else />
-            <span class="hidden @xl:inline">{{ summaryStreaming ? '摘要生成中…' : 'AI 摘要' }}</span>
+            <span class="hidden @5xl:inline">{{ summaryStreaming ? '摘要生成中…' : 'AI 摘要' }}</span>
           </button>
         </a-tooltip>
 
@@ -417,7 +463,7 @@ onBeforeUnmount(() => {
           >
             <LoadingOutlined v-if="translating" />
             <TranslationOutlined v-else />
-            <span class="hidden @xl:inline">{{ translating ? '翻译中…' : '全文翻译' }}</span>
+            <span class="hidden @5xl:inline">{{ translating ? '翻译中…' : '全文翻译' }}</span>
           </button>
         </a-tooltip>
 
@@ -438,7 +484,7 @@ onBeforeUnmount(() => {
             <LoadingOutlined v-if="fetchingFullContent" class="animate-spin" />
             <ThunderboltOutlined v-else-if="!isFullFetched" />
             <CheckCircleOutlined v-else />
-            <span class="hidden @xl:inline">{{ fetchingFullContent ? '提取中…' : isFullFetched ? '已提取全文' : '提取全文' }}</span>
+            <span class="hidden @5xl:inline">{{ fetchingFullContent ? '提取中…' : isFullFetched ? '已提取全文' : '提取全文' }}</span>
           </button>
         </a-tooltip>
 
@@ -458,7 +504,7 @@ onBeforeUnmount(() => {
           >
             <GlobalOutlined v-if="effectiveViewMode === 'webpage'" />
             <ReadOutlined v-else />
-            <span class="hidden @xl:inline">{{ effectiveViewMode === 'webpage' ? '原网页' : '纯正文' }}</span>
+            <span class="hidden @5xl:inline">{{ effectiveViewMode === 'webpage' ? '原网页' : '纯正文' }}</span>
           </button>
         </a-tooltip>
 
@@ -493,7 +539,7 @@ onBeforeUnmount(() => {
             @click="speak"
           >
             <SoundOutlined />
-            <span class="hidden @xl:inline">{{ speaking ? '停止播放' : '朗读' }}</span>
+            <span class="hidden @5xl:inline">{{ speaking ? '停止播放' : '朗读' }}</span>
           </button>
         </a-tooltip>
 
@@ -516,7 +562,7 @@ onBeforeUnmount(() => {
             @click="addToKb"
           >
             <DatabaseOutlined />
-            <span class="hidden @3xl:inline">加入知识库</span>
+            <span class="hidden @5xl:inline">加入知识库</span>
           </button>
         </a-tooltip>
 
@@ -525,7 +571,7 @@ onBeforeUnmount(() => {
 
         <!-- 快速标星与稍后读 -->
         <div class="flex shrink-0 items-center gap-1">
-          <a-tooltip :title="article.is_favorite ? '取消收藏' : '收藏'">
+          <a-tooltip :title="article.is_favorite ? '取消收藏（S）' : '收藏（S）'">
             <button
               class="grid size-8 place-items-center rounded-xl text-xs transition-colors hover:bg-[var(--bg-surface-sunken)] cursor-pointer border border-transparent hover:border-[var(--border-subtle)]"
               :class="article.is_favorite ? 'text-amber-500' : 'text-[var(--text-muted)] hover:text-amber-500'"
@@ -538,7 +584,7 @@ onBeforeUnmount(() => {
             </button>
           </a-tooltip>
 
-          <a-tooltip :title="article.is_read_later ? '取消稍后读' : '稍后读'">
+          <a-tooltip :title="article.is_read_later ? '取消稍后读（T）' : '稍后读（T）'">
             <button
               class="grid size-8 place-items-center rounded-xl text-xs transition-colors hover:bg-[var(--bg-surface-sunken)] cursor-pointer border border-transparent hover:border-[var(--border-subtle)]"
               :class="article.is_read_later ? 'text-[var(--primary-color)]' : 'text-[var(--text-muted)] hover:text-[var(--primary-color)]'"
@@ -551,7 +597,20 @@ onBeforeUnmount(() => {
             </button>
           </a-tooltip>
 
-          <a-tooltip v-if="article.url" title="打开原文链接">
+          <a-tooltip :title="article.is_read ? '标为未读（M）' : '标为已读（M）'">
+            <button
+              class="grid size-8 place-items-center rounded-xl text-xs transition-colors hover:bg-[var(--bg-surface-sunken)] cursor-pointer border border-transparent hover:border-[var(--border-subtle)]"
+              :class="article.is_read ? 'text-emerald-500' : 'text-[var(--text-muted)] hover:text-emerald-500'"
+              :aria-label="article.is_read ? '标为未读' : '标为已读'"
+              data-testid="action-read-toggle"
+              @click="toggleRead"
+            >
+              <CheckCircleOutlined v-if="article.is_read" />
+              <ReadOutlined v-else />
+            </button>
+          </a-tooltip>
+
+          <a-tooltip v-if="article.url" title="打开原文链接（B）">
             <a
               :href="article.url"
               target="_blank"
@@ -560,6 +619,17 @@ onBeforeUnmount(() => {
             >
               <LinkOutlined />
             </a>
+          </a-tooltip>
+
+          <a-tooltip title="不再显示这篇（H）">
+            <button
+              class="grid size-8 place-items-center rounded-xl text-xs text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-sunken)] hover:text-rose-500 cursor-pointer border border-transparent hover:border-[var(--border-subtle)]"
+              aria-label="隐藏这篇"
+              data-testid="action-hide"
+              @click="emit('hide')"
+            >
+              <StopOutlined />
+            </button>
           </a-tooltip>
         </div>
 
@@ -580,7 +650,7 @@ onBeforeUnmount(() => {
             @click="toggleAssistant"
           >
             <ThunderboltOutlined class="text-xs" />
-            <span class="hidden @3xl:inline">AI 伴读</span>
+            <span class="hidden @5xl:inline">AI 伴读</span>
           </button>
         </a-tooltip>
       </div>

@@ -305,6 +305,75 @@ async def test_stop_waits_for_running_pipeline(db: Database, clock) -> None:
 
 
 @pytest.mark.asyncio
+async def test_cleanup_media_runs_even_when_cache_disabled(
+    db: Database, clock, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """开关关掉后仍要回收。
+
+    关掉之后 `/api/media/proxy` 直接 404，磁盘上的文件再也不会被读到；
+    如果清理也跟着跳过，那批文件就永远占着空间，只能等用户手动删目录。
+    """
+    from airss.feed import media as media_mod
+
+    media_mod._total_bytes = None
+    monkeypatch.setattr(media_mod, "_total_bytes", None)
+
+    root = media_mod.cache_root(tmp_path)
+    stale = root / "aa" / "deadbeef.png"
+    stale.parent.mkdir(parents=True, exist_ok=True)
+    stale.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 32)
+    old = 1_600_000_000.0  # 2020 年，远超 7 天
+    import os
+
+    os.utime(stale, (old, old))
+
+    # 默认配置就是关闭
+    config = await media_mod.load_config(db)
+    assert config.enabled is False
+
+    scheduler = Scheduler(db, clock, data_dir=tmp_path)
+    await scheduler._cleanup_media()
+
+    assert not stale.exists()
+
+
+@pytest.mark.asyncio
+async def test_kick_cleanup_does_not_start_second_run(
+    db: Database, clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """上一轮清理没跑完时不能再起一轮。
+
+    VACUUM 在大库上可能超过一小时，两个清理任务会争同一把写锁，
+    而且第二个的 DELETE 看不到第一个的成果——白跑一遍还拖慢抓取。
+    """
+    import asyncio
+
+    started = 0
+    release = asyncio.Event()
+
+    async def slow_cleanup(self) -> None:  # noqa: ANN001
+        nonlocal started
+        started += 1
+        await release.wait()
+
+    monkeypatch.setattr(Scheduler, "_run_cleanup", slow_cleanup)
+
+    scheduler = Scheduler(db, clock, data_dir=None)
+    scheduler._kick_cleanup()
+    await asyncio.sleep(0)  # 让第一轮跑起来
+
+    # 时间已经过了节流窗口，唯一拦住第二轮的就是"上一轮还在跑"
+    scheduler._last_cleanup = 0.0
+    scheduler._kick_cleanup()
+    await asyncio.sleep(0)
+
+    assert started == 1
+
+    release.set()
+    await scheduler.stop()
+
+
+@pytest.mark.asyncio
 async def test_pipeline_is_not_started_twice_concurrently(db: Database, clock) -> None:
     """上一轮还没跑完时不能再来一轮：会重复写向量、重复花钱。"""
     import asyncio

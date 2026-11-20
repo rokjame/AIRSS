@@ -36,6 +36,38 @@ const settings = useSettingsStore()
 
 const failedImages = ref<Set<number>>(new Set())
 
+/** 卡片上最多显示几个标签，超出的折成 +N */
+const MAX_TAGS = 3
+
+/**
+ * 卡片上要显示的标签。
+ *
+ * 标签名是模型抽出来的短语，偶尔会带首尾空白或重复，这里顺手收拾一下；
+ * 超过 MAX_TAGS 的部分不摆出来，但保住 title 里的全量，鼠标悬停能看到。
+ */
+function visibleTags(article: Article): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of article.tags ?? []) {
+    const name = raw.trim()
+    if (!name || seen.has(name)) continue
+    seen.add(name)
+    out.push(name)
+    if (out.length >= MAX_TAGS) break
+  }
+  return out
+}
+
+/**
+ * 点标签筛选。
+ *
+ * 再点当前标签等于取消——用户点到同一个胶囊上多半是想退回去，
+ * 再让他去找列表头的「清除」是多余的一步。
+ */
+function pickTag(name: string): void {
+  void feeds.setView({ tag: feeds.tag === name ? '' : name })
+}
+
 /**
  * 这条是否该淡出。
  *
@@ -410,6 +442,38 @@ function cleanSummary(title: string | null | undefined, summary: string | null |
                 <template v-else>{{ seg.text }}</template>
               </template>
             </p>
+
+            <!-- 标签行：抽取出的主题词，点一下即按标签筛。最多三枚，
+                 再多对分诊没帮助，只是把卡片撑高 -->
+            <div
+              v-if="visibleTags(article).length > 0"
+              class="mt-1.5 flex flex-wrap items-center gap-1"
+              data-testid="article-tags"
+            >
+              <button
+                v-for="name in visibleTags(article)"
+                :key="name"
+                type="button"
+                class="shrink-0 max-w-[110px] truncate rounded px-1.5 py-0.5 text-[10px] leading-tight transition-colors cursor-pointer"
+                :class="
+                  feeds.tag === name
+                    ? 'bg-[color-mix(in_srgb,var(--primary-color)_16%,transparent)] text-[var(--primary-color)] font-semibold'
+                    : 'bg-[var(--bg-surface-sunken)] text-[var(--text-muted)] hover:text-[var(--primary-color)] hover:bg-[color-mix(in_srgb,var(--primary-color)_10%,transparent)]'
+                "
+                :title="`按标签「${name}」筛选`"
+                :data-testid="`article-tag-${name}`"
+                @click.stop="pickTag(name)"
+              >
+                {{ name }}
+              </button>
+              <span
+                v-if="(article.tags?.length ?? 0) > MAX_TAGS"
+                class="shrink-0 px-0.5 text-[10px] leading-tight text-[var(--text-muted)]"
+                :title="(article.tags ?? []).slice(MAX_TAGS).join('、')"
+              >
+                +{{ (article.tags?.length ?? 0) - MAX_TAGS }}
+              </span>
+            </div>
           </div>
 
           <!-- 右侧封面主图（当存在主图且未加载失败时） -->
@@ -422,7 +486,7 @@ function cleanSummary(title: string | null | undefined, summary: string | null |
               :src="getArticleImage(article)!"
               :alt="article.title"
               loading="lazy"
-              referrerpolicy="no-referrer"
+              referrerpolicy="strict-origin-when-cross-origin"
               class="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
               @error="handleImageError(article.id)"
             />

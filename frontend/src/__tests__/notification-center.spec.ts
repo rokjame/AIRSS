@@ -65,10 +65,20 @@ function makeRouter() {
   })
 }
 
+const mounted: { unmount: () => void }[] = []
+
 async function mountCenter() {
   const router = makeRouter()
   await router.push('/')
-  const wrapper = mount(NotificationCenter, { global: { plugins: [router] } })
+  const wrapper = mount(NotificationCenter, {
+    global: {
+      plugins: [router],
+      // VTU 默认把 Teleport 替换成原地渲染的 stub，那样测不到真实挂载点
+      stubs: { teleport: false },
+    },
+    attachTo: document.body,
+  })
+  mounted.push(wrapper)
   await flushPromises()
   return { wrapper, router }
 }
@@ -78,6 +88,20 @@ async function openPanel(wrapper: Awaited<ReturnType<typeof mountCenter>>['wrapp
   await flushPromises()
 }
 
+/**
+ * 面板 Teleport 到了 body，不在组件子树里，`wrapper.find` 找不到。
+ * 测试统一从 document 查，避免依赖 Teleport 目标。
+ */
+function q(selector: string): HTMLElement | null {
+  return document.querySelector<HTMLElement>(selector)
+}
+
+function click(selector: string): void {
+  const el = q(selector)
+  if (!el) throw new Error(`找不到 ${selector}`)
+  el.click()
+}
+
 describe('NotificationCenter 通知中心', () => {
   beforeEach(() => {
     localStorage.clear()
@@ -85,6 +109,10 @@ describe('NotificationCenter 通知中心', () => {
   })
 
   afterEach(() => {
+    // 组件挂到了 body 上，必须先卸载再清，否则清空 body 会让 Vue 的
+    // insertBefore 拿到 null（下一次挂载时父节点已不在文档里）
+    while (mounted.length > 0) mounted.pop()?.unmount()
+    document.body.innerHTML = ''
     vi.unstubAllGlobals()
   })
 
@@ -118,10 +146,10 @@ describe('NotificationCenter 通知中心', () => {
     const { wrapper } = await mountCenter()
     await openPanel(wrapper)
 
-    const panel = wrapper.find('[data-testid="notification-panel"]')
-    expect(panel.exists()).toBe(true)
-    expect(panel.text()).toContain('「阮一峰」恢复抓取')
-    expect(panel.text()).toContain('已恢复')
+    const panel = q('[data-testid="notification-panel"]')
+    expect(panel).not.toBeNull()
+    expect(panel?.textContent).toContain('「阮一峰」恢复抓取')
+    expect(panel?.textContent).toContain('已恢复')
   })
 
   it('空收件箱给出说明文案', async () => {
@@ -129,7 +157,7 @@ describe('NotificationCenter 通知中心', () => {
     const { wrapper } = await mountCenter()
     await openPanel(wrapper)
 
-    expect(wrapper.find('[data-testid="notification-empty"]').exists()).toBe(true)
+    expect(q('[data-testid="notification-empty"]')).not.toBeNull()
   })
 
   it('全部已读按钮调用接口并清掉徽标', async () => {
@@ -144,7 +172,7 @@ describe('NotificationCenter 通知中心', () => {
     const { wrapper } = await mountCenter()
     await openPanel(wrapper)
 
-    await wrapper.find('[data-testid="notification-mark-read"]').trigger('click')
+    click('[data-testid="notification-mark-read"]')
     await flushPromises()
 
     expect(calls.some((url) => url.includes('/api/notifications/read'))).toBe(true)
@@ -161,7 +189,7 @@ describe('NotificationCenter 通知中心', () => {
     const { wrapper, router } = await mountCenter()
     await openPanel(wrapper)
 
-    await wrapper.find('[data-testid="notification-9"]').trigger('click')
+    click('[data-testid="notification-9"]')
     await flushPromises()
 
     expect(calls.some((call) => call.url.includes('/api/notifications/read'))).toBe(true)
@@ -173,19 +201,44 @@ describe('NotificationCenter 通知中心', () => {
     const { wrapper } = await mountCenter()
     await openPanel(wrapper)
 
-    expect(wrapper.find('[data-testid="notification-more"]').exists()).toBe(true)
+    expect(q('[data-testid="notification-more"]')).not.toBeNull()
   })
 
   it('点击面板外部会收起', async () => {
     stub({ unread: 1, items: [entry({ id: 4 })] })
     const { wrapper } = await mountCenter()
     await openPanel(wrapper)
-    expect(wrapper.find('[data-testid="notification-panel"]').exists()).toBe(true)
+    expect(q('[data-testid="notification-panel"]')).not.toBeNull()
 
     document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
     await flushPromises()
 
-    expect(wrapper.find('[data-testid="notification-panel"]').exists()).toBe(false)
+    expect(q('[data-testid="notification-panel"]')).toBeNull()
+  })
+
+  it('点击面板内部不会收起', async () => {
+    stub({ unread: 1, items: [entry({ id: 5 })] })
+    const { wrapper } = await mountCenter()
+    await openPanel(wrapper)
+
+    q('[data-testid="notification-panel"]')?.dispatchEvent(
+      new MouseEvent('mousedown', { bubbles: true }),
+    )
+    await flushPromises()
+
+    expect(q('[data-testid="notification-panel"]')).not.toBeNull()
+  })
+
+  it('面板挂到 body 上，不受侧栏 overflow-hidden 裁切', async () => {
+    stub({ unread: 1, items: [entry({ id: 6 })] })
+    const { wrapper } = await mountCenter()
+    await openPanel(wrapper)
+
+    const panel = q('[data-testid="notification-panel"]')
+    expect(panel).not.toBeNull()
+    // 关键不是具体父节点（Transition 会包一层），而是它已经脱离组件子树
+    expect(wrapper.element.contains(panel as Node)).toBe(false)
+    expect(panel?.className).toContain('fixed')
   })
 
   it('未读数请求失败时不打扰用户，也不显示徽标', async () => {

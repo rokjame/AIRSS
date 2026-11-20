@@ -68,7 +68,16 @@ class Chunk:
     usage: Usage | None = None
 
 
-class ProviderError(RuntimeError):
+class AiError(RuntimeError):
+    """AI 相关错误的总基类，message 可直接展示。
+
+    放在 types.py 而不是 service.py：`ProviderError` 也要挂在这棵树上，
+    否则上层的 `except AiError` 抓不到上游故障，只能落到 `except Exception`
+    打一整段 traceback。上游掉线是可预期的降级场景，不该按代码缺陷报。
+    """
+
+
+class ProviderError(AiError):
     """上游调用失败。message 面向用户，不含密钥与请求头。"""
 
 
@@ -110,6 +119,7 @@ __all__ = [
     "FEATURE_TAGGING",
     "FEATURE_TRANSLATE",
     "FEATURES",
+    "AiError",
     "Chunk",
     "Completion",
     "Message",

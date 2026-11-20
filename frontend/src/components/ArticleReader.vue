@@ -326,7 +326,7 @@ function onContentClick(event: MouseEvent): void {
         <img
           :src="lightbox"
           alt="Preview"
-          referrerpolicy="no-referrer"
+          referrerpolicy="strict-origin-when-cross-origin"
           class="max-h-[90vh] max-w-[90vw] object-contain rounded-lg"
         />
       </div>
@@ -340,28 +340,68 @@ function onContentClick(event: MouseEvent): void {
   line-height: var(--reading-leading, 1.7);
   font-weight: var(--reading-font-weight, 400);
   letter-spacing: var(--reading-letter-spacing, normal);
-  -webkit-text-stroke: var(--reading-text-stroke, 0px);
+  /* 字体描边与墨晕：移植自脚本 416688 的 fontAdvancedStyle。
+     脚本原样是两个独立属性：
+       -webkit-text-stroke: var(--fr-font-stroke);   // 0.015px currentcolor
+       text-shadow: var(--fr-font-shadow);           // 0 0 0.75px #7c7c7cdd
+     放在容器上让后代继承，与脚本的 :is(选择器){…} 等价。 */
+  -webkit-text-stroke: var(--reading-text-stroke, 0px currentcolor);
   text-shadow: var(--reading-text-shadow, none);
   -webkit-font-smoothing: var(--reading-smoothing, auto);
+  text-rendering: var(--reading-text-render, optimizeLegibility);
+  font-kerning: var(--reading-font-kerning, auto);
+  font-optical-sizing: var(--reading-font-optical, auto);
   color: var(--text-primary);
   overflow-wrap: break-word;
   text-wrap: pretty;
+  /* 两端对齐跟随设置。放在容器上而不是 p 上：列表项、div 里的正文也一并对齐。 */
+  text-align: var(--reading-align, left);
 }
 
-.reading-body :deep(p),
-.reading-body :deep(li),
-.reading-body :deep(blockquote),
+/* 粗体豁免描边（脚本的 fixStroke → `ultimate-bold-correct` 规则，`_m.js:1464-1465`）：
+     .ultimate-bold-correct,[ultimate-bold-correct]{
+       font-synthesis:weight style!important;
+       -webkit-text-stroke:var(--fr-fix-stroke)!important;   // 0px transparent
+     }
+   字重 ≥600 时字形本来就厚，再描边只会糊成一团；墨晕保留。 */
+.reading-body :deep(h1),
 .reading-body :deep(h2),
 .reading-body :deep(h3),
 .reading-body :deep(h4),
-.reading-body :deep(a),
-.reading-body :deep(span) {
-  -webkit-text-stroke: var(--reading-text-stroke, 0px);
-  text-shadow: var(--reading-text-shadow, none);
+.reading-body :deep(h5),
+.reading-body :deep(h6),
+.reading-body :deep(b),
+.reading-body :deep(strong) {
+  font-synthesis: weight style;
+  -webkit-text-stroke: var(--reading-no-stroke, 0px transparent);
+}
+
+/* 代码块整族豁免。脚本的 `fontEx` 默认值（`_m.js:1394`）就是
+     `[class*='watermark' i],.textLayer *,pre,pre *,code,code *`
+   而 `cssExclude`（`_m.js:1461`）对这批选择器下的是排除规则：
+     :is(fontEx){ text-shadow:none!important;
+                  -webkit-text-stroke:0px transparent!important }
+   两个属性各自由开关控制，开启哪个就排除哪个。等宽字体加描边会糊成一团。 */
+.reading-body :deep(pre),
+.reading-body :deep(pre *),
+.reading-body :deep(code),
+.reading-body :deep(code *) {
+  text-shadow: none;
+  -webkit-text-stroke: var(--reading-no-stroke, 0px transparent);
 }
 
 .reading-body :deep(p) {
   margin: 0 0 var(--reading-paragraph-spacing, 1.3em);
+  text-indent: var(--reading-indent, 0);
+}
+
+/* 图注、引用、列表项里的段落不缩进：它们各自已经有缩进或居中，
+   再叠一层首行缩进只会让第一行比后面短一截，看着像排坏了。 */
+.reading-body :deep(figure p),
+.reading-body :deep(blockquote p),
+.reading-body :deep(li p),
+.reading-body :deep(table p) {
+  text-indent: 0;
 }
 
 .reading-body :deep(h2),
@@ -406,6 +446,52 @@ function onContentClick(event: MouseEvent): void {
   border-radius: var(--radius-lg);
   cursor: zoom-in;
   margin: 1.5em auto;
+}
+
+/* 内嵌播放器：不给尺寸会塌成 150px 的默认高度，或按 iframe 内容高度撑成几千像素。
+   16:9 的 aspect-ratio 让 BBC / YouTube / B 站这些横版播放器都落在一个合理高度。
+   音频播放器自己带了 height（抽取时给的 80），交给它按内容高度显示——
+   用属性选而不是另加类名，省得前端还要认识后端的约定。 */
+.reading-body :deep(iframe:not([height])) {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  height: auto;
+  margin: 1.6em auto;
+  border: 0;
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface-sunken);
+}
+
+.reading-body :deep(iframe[height]) {
+  display: block;
+  width: 100%;
+  margin: 1.2em auto;
+  border: 0;
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface-sunken);
+}
+
+.reading-body :deep(video) {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 1.6em auto;
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface-sunken);
+}
+
+.reading-body :deep(audio) {
+  display: block;
+  width: 100%;
+  margin: 1.2em 0;
+}
+
+/* 窄屏上 16:9 会让竖版视频显得太小，改成按内容比例 */
+@media (max-width: 640px) {
+  .reading-body :deep(iframe:not([height])) {
+    aspect-ratio: 4 / 3;
+  }
 }
 
 .reading-body :deep(pre) {
@@ -479,6 +565,17 @@ function onContentClick(event: MouseEvent): void {
   font-size: 0.85em;
   color: var(--text-muted);
   text-align: center;
+}
+
+/* 图注。源站常把说明写成 figure 里的 <p>（BBC 是 figure > div > p，
+   少数派是 figure 后面的 p.Copyright），白名单不做标签改写，
+   于是它们和正文一个字号一个颜色，读起来像正文里插了一句无关的话。
+   按位置认：figure 里的段落就是图注。 */
+.reading-body :deep(figure p) {
+  margin: 0.5em 0 0;
+  font-size: 0.85em;
+  line-height: 1.6;
+  color: var(--text-muted);
 }
 
 /* 引用跳转高亮：唯一被设计过的「应答」瞬间，指数 ease-out */

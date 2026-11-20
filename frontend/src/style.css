@@ -120,16 +120,27 @@ body {
   font-size: 1rem;
   font-weight: var(--ui-font-weight, 450);
   line-height: 1.55;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+  /* 不给 -webkit-font-smoothing：Windows 上它会把笔画抹细发虚（实测改这个
+     属性像素完全不变，真正起作用的是下面的 kerning / optical-sizing）。
+     油猴脚本同样只在 macOS 上给 antialiased / grayscale。 */
   text-rendering: optimizeLegibility;
+  font-kerning: normal;
+  font-optical-sizing: auto;
   overscroll-behavior-y: none;
   font-variant-numeric: tabular-nums;
   transition: background-color var(--duration-smooth) var(--ease-out),
     color var(--duration-smooth) var(--ease-out);
 }
 
-/* ---- 全局界面字重与厚度增强（参考油猴脚本 416688 核心物理增强算法） ---- */
+/* ---- 全局界面字重增强 ----
+   只挂在 body 与表单控件上，靠继承传下去。绝不能直接命中 p / span / h1-h4：
+   正文里 p 有 .reading-body 的规则覆盖，但 td / dd / figcaption / em 这些
+   没有，会落到这里拿界面规则，于是同一篇文章的字重不一致。
+
+   界面层只改字重，不加描边也不加墨晕。脚本 416688 的渲染规则只作用于
+   `fontCSS` 命中的内容文字，且排除了 icon / symbols 这类图标字体；界面上的
+   12~13px 标签、按钮、表头在脚本里根本不会被选中。在这层加 0.75px 灰墨晕
+   会把小字号糊掉（实测同一块设置页 ring 3.49 → 关掉后 1.72）。 */
 html[data-ui-weight="normal"] body,
 html[data-ui-weight="normal"] button,
 html[data-ui-weight="normal"] input,
@@ -138,7 +149,7 @@ html[data-ui-weight="normal"] textarea,
 html[data-ui-weight="normal"] .ant-btn,
 html[data-ui-weight="normal"] .ant-typography {
   font-weight: 400 !important;
-  -webkit-text-stroke: 0px !important;
+  -webkit-text-stroke: 0 !important;
   text-shadow: none !important;
 }
 
@@ -148,14 +159,9 @@ html[data-ui-weight="medium"] input,
 html[data-ui-weight="medium"] select,
 html[data-ui-weight="medium"] textarea,
 html[data-ui-weight="medium"] .ant-btn,
-html[data-ui-weight="medium"] .ant-typography,
-html[data-ui-weight="medium"] h1,
-html[data-ui-weight="medium"] h2,
-html[data-ui-weight="medium"] h3,
-html[data-ui-weight="medium"] h4,
-html[data-ui-weight="medium"] p,
-html[data-ui-weight="medium"] span {
-  -webkit-text-stroke: var(--ui-text-stroke, 0.15px currentColor);
+html[data-ui-weight="medium"] .ant-typography {
+  -webkit-text-stroke: 0;
+  text-shadow: none;
 }
 
 html[data-ui-weight="semibold"] body,
@@ -164,15 +170,27 @@ html[data-ui-weight="semibold"] input,
 html[data-ui-weight="semibold"] select,
 html[data-ui-weight="semibold"] textarea,
 html[data-ui-weight="semibold"] .ant-btn,
-html[data-ui-weight="semibold"] .ant-typography,
-html[data-ui-weight="semibold"] h1,
-html[data-ui-weight="semibold"] h2,
-html[data-ui-weight="semibold"] h3,
-html[data-ui-weight="semibold"] h4,
-html[data-ui-weight="semibold"] p,
-html[data-ui-weight="semibold"] span {
-  -webkit-text-stroke: var(--ui-text-stroke, 0.28px currentColor);
-  text-shadow: var(--ui-text-shadow, 0 0 0.4px currentColor);
+html[data-ui-weight="semibold"] .ant-typography {
+  -webkit-text-stroke: 0;
+  text-shadow: none;
+}
+
+/* 粗体豁免描边，与脚本 `makeBoldFixCss` 同一写法：
+     .ultimate-bold-correct,[ultimate-bold-correct]{
+       font-synthesis:weight style!important;
+       -webkit-text-stroke:var(--fr-fix-stroke)!important;
+     }
+   字重 ≥600 时字形本来就厚，再描边只会糊成一团；墨晕保留。 */
+html[data-ui-weight] h1,
+html[data-ui-weight] h2,
+html[data-ui-weight] h3,
+html[data-ui-weight] h4,
+html[data-ui-weight] h5,
+html[data-ui-weight] h6,
+html[data-ui-weight] b,
+html[data-ui-weight] strong {
+  font-synthesis: weight style;
+  -webkit-text-stroke: var(--reading-no-stroke, 0px transparent);
 }
 
 /* ---- 浏览器表面：没画到的部分也带着设计。craft-floor 的硬性项 ---- */

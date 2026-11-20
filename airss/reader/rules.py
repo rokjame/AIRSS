@@ -282,10 +282,14 @@ def _match_date(operator: str, published: Any, values: list[str]) -> bool:
         right = _parse_dt(value)
         if right is None:
             continue
+        # 把两侧拉到同一时区基准再比较。文章时间来自 feed，规则值是用户手填的，
+        # 两边带不带时区都可能——直接比会抛 "can't compare offset-naive and
+        # offset-aware datetimes"，所以缺时区的一方按另一边对齐（都当 UTC 理解）。
         if left.tzinfo is None and right.tzinfo is not None:
-            right = right.replace(tzinfo=None)
+            left_cmp = left.replace(tzinfo=right.tzinfo)
         elif left.tzinfo is not None and right.tzinfo is None:
-            left_cmp = left.replace(tzinfo=None)
+            right = right.replace(tzinfo=left.tzinfo)
+            left_cmp = left
         else:
             left_cmp = left
         if operator == "before" and left_cmp < right:

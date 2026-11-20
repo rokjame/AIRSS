@@ -167,3 +167,49 @@ async def test_prune_reports_freed_bytes(client: httpx.AsyncClient) -> None:
     assert pruned.status_code == 200, pruned.text
     assert pruned.json()["freed_bytes"] == len(PNG)
     assert not target.exists()
+
+
+async def test_video_endpoint_requires_login(client: httpx.AsyncClient) -> None:
+    response = await client.get("/api/media/video", params={"src": "https://www.bbc.com/ws/av-embeds/x/y"})
+    assert response.status_code == 401
+
+
+async def test_video_endpoint_reports_unplayable(client: httpx.AsyncClient, monkeypatch) -> None:
+    """解析不出来时返回 available=false，前端据此保留 iframe，而不是报错。"""
+    await register(client, "admin@example.com")
+
+    async def nothing(*_args, **_kwargs):
+        return None
+
+    from airss.feed import video
+
+    monkeypatch.setattr(video, "resolve", nothing)
+
+    response = await client.get(
+        "/api/media/video", params={"src": "https://example.com/embed/1"}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {"available": False, "kind": None, "src": None, "poster": None}
+
+
+async def test_video_endpoint_returns_hls(client: httpx.AsyncClient, monkeypatch) -> None:
+    from airss.feed import video
+
+    await register(client, "admin@example.com")
+
+    async def fake(*_args, **_kwargs):
+        return video.VideoStream(kind="hls", src="https://cdn.example.com/m.m3u8", poster="https://cdn.example.com/p.jpg")
+
+    monkeypatch.setattr(video, "resolve", fake)
+
+    response = await client.get(
+        "/api/media/video", params={"src": "https://www.bbc.com/ws/av-embeds/x/y"}
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {
+        "available": True,
+        "kind": "hls",
+        "src": "https://cdn.example.com/m.m3u8",
+        "poster": "https://cdn.example.com/p.jpg",
+    }
+

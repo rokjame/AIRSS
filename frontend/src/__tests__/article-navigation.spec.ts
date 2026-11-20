@@ -307,4 +307,172 @@ describe('ReadingView 上下篇导航', () => {
 
     expect(feeds.openArticleId).not.toBe(3)
   })
+
+  it('翻到下一篇时正文回到顶部', async () => {
+    const articles = [makeArticle(1), makeArticle(2), makeArticle(3)]
+    stubFetch({ articles })
+    const { wrapper } = await mountReader(2)
+
+    const scroller = wrapper.get('[data-testid="reader-scroll"]').element as HTMLElement
+    // jsdom 不做布局，scrollHeight 恒为 0；手动摆一个「已经往下读了一段」的状态
+    Object.defineProperty(scroller, 'scrollHeight', { value: 4000, configurable: true })
+    Object.defineProperty(scroller, 'clientHeight', { value: 800, configurable: true })
+    scroller.scrollTop = 2600
+
+    await wrapper.get('[data-testid="action-next"]').trigger('click')
+    await flushPromises()
+
+    expect(scroller.scrollTop).toBe(0)
+  })
+})
+
+describe('阅读页单键操作', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    setActivePinia(createPinia())
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('S 切换收藏，T 切换稍后读，M 切换已读', async () => {
+    const articles = [makeArticle(1), makeArticle(2)]
+    stubFetch({ articles })
+    const { feeds } = await mountReader(1)
+    const article = feeds.articles[0]!
+
+    expect(article.is_favorite).toBe(false)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', bubbles: true }))
+    await flushPromises()
+    expect(article.is_favorite).toBe(true)
+
+    expect(article.is_read_later).toBe(false)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 't', bubbles: true }))
+    await flushPromises()
+    expect(article.is_read_later).toBe(true)
+
+    // 打开即已读，再按一次改回未读
+    expect(article.is_read).toBe(true)
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'm', bubbles: true }))
+    await flushPromises()
+    expect(article.is_read).toBe(false)
+  })
+
+  it('大写键位同样生效', async () => {
+    const articles = [makeArticle(1), makeArticle(2)]
+    stubFetch({ articles })
+    const { feeds } = await mountReader(1)
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'S', bubbles: true }))
+    await flushPromises()
+    expect(feeds.articles[0]!.is_favorite).toBe(true)
+  })
+
+  it('输入框里敲单键不触发操作', async () => {
+    const articles = [makeArticle(1), makeArticle(2)]
+    stubFetch({ articles })
+    const { feeds } = await mountReader(1)
+
+    const input = document.createElement('input')
+    document.body.appendChild(input)
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 's', bubbles: true }))
+    await flushPromises()
+    expect(feeds.articles[0]!.is_favorite).toBe(false)
+    document.body.removeChild(input)
+  })
+
+  it('H 隐藏当前篇后自动翻到下一篇', async () => {
+    const articles = [makeArticle(1), makeArticle(2), makeArticle(3)]
+    stubFetch({ articles })
+    const { feeds } = await mountReader(2)
+    expect(feeds.openArticleId).toBe(2)
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'h', bubbles: true }))
+    await flushPromises()
+
+    // 第 2 篇从列表里消失，正文切到原本的下一篇
+    expect(feeds.articles.map((item) => item.id)).not.toContain(2)
+    expect(feeds.openArticleId).toBe(3)
+  })
+
+  it('隐藏列表最后一篇时退回上一篇', async () => {
+    const articles = [makeArticle(1), makeArticle(2)]
+    stubFetch({ articles })
+    const { feeds } = await mountReader(2)
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'h', bubbles: true }))
+    await flushPromises()
+
+    expect(feeds.openArticleId).toBe(1)
+  })
+})
+
+describe('阅读位置记忆', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    setActivePinia(createPinia())
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  /** jsdom 不做布局，scrollHeight/clientHeight 都是 0；这里摆一份固定几何 */
+  function setGeometry(el: HTMLElement, scrollHeight: number, clientHeight: number): void {
+    Object.defineProperty(el, 'scrollHeight', { value: scrollHeight, configurable: true })
+    Object.defineProperty(el, 'clientHeight', { value: clientHeight, configurable: true })
+  }
+
+  it('翻到下一篇时把上一篇读到哪儿记下来', async () => {
+    const articles = [makeArticle(1), makeArticle(2)]
+    stubFetch({ articles })
+    const { wrapper } = await mountReader(1)
+
+    const scroller = wrapper.get('[data-testid="reader-scroll"]').element as HTMLElement
+    setGeometry(scroller, 4000, 800)
+    scroller.scrollTop = 1600 // 0.5
+    // jsdom 改 scrollTop 不会派发 scroll 事件，手动补一次
+    scroller.dispatchEvent(new Event('scroll'))
+    await wrapper.get('[data-testid="action-next"]').trigger('click')
+    await flushPromises()
+
+    const raw = JSON.parse(localStorage.getItem('airss.reading.progress.v1') ?? '{}')
+    expect(raw['1'].ratio).toBeCloseTo(0.5, 3)
+  })
+
+  it('重新打开有记录的篇会滚回原位，没记录的从头开始', async () => {
+    const articles = [makeArticle(1), makeArticle(2)]
+    stubFetch({ articles })
+    localStorage.setItem(
+      'airss.reading.progress.v1',
+      JSON.stringify({ '2': { ratio: 0.4, at: Date.now() } }),
+    )
+    const { wrapper } = await mountReader(1)
+
+    const scroller = wrapper.get('[data-testid="reader-scroll"]').element as HTMLElement
+    setGeometry(scroller, 4000, 800)
+
+    await wrapper.get('[data-testid="action-next"]').trigger('click')
+    await flushPromises()
+    // 恢复是分几拍做的，等定时器落地
+    await new Promise((resolve) => setTimeout(resolve, 300))
+
+    expect(scroller.scrollTop).toBeCloseTo(0.4 * 3200, 0)
+  })
+
+  it('读到文末的篇不记位置，下次从头开始', async () => {
+    const articles = [makeArticle(1), makeArticle(2)]
+    stubFetch({ articles })
+    const { wrapper } = await mountReader(1)
+
+    const scroller = wrapper.get('[data-testid="reader-scroll"]').element as HTMLElement
+    setGeometry(scroller, 4000, 800)
+    scroller.scrollTop = 3200 // 文末
+    await wrapper.get('[data-testid="action-next"]').trigger('click')
+    await flushPromises()
+
+    const raw = JSON.parse(localStorage.getItem('airss.reading.progress.v1') ?? '{}')
+    expect(raw['1']).toBeUndefined()
+  })
 })

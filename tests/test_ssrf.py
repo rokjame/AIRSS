@@ -85,6 +85,28 @@ def test_allowed_alternative_ports():
     assert check_url("https://example.com:8443/feed", resolver=PUBLIC).port == 8443
 
 
+def test_arbitrary_port_is_allowed_once_private_networks_are_allowed(monkeypatch):
+    """放开内网访问后端口白名单不再有意义：自建 RSS 常跑在 :3000 / :5000 / :8000。"""
+    monkeypatch.setenv("AIRSS_ALLOW_PRIVATE_NETWORKS", "1")
+    assert check_url("http://127.0.0.1:3000/feed").port == 3000
+    assert check_url("http://192.168.1.20:5000/feed").port == 5000
+    assert check_url("https://example.com:8000/feed", resolver=PUBLIC).port == 8000
+
+
+def test_non_web_ports_are_still_blocked_without_private_access(monkeypatch):
+    """未放开内网时白名单必须仍然生效。"""
+    monkeypatch.delenv("AIRSS_ALLOW_PRIVATE_NETWORKS", raising=False)
+    with pytest.raises(SSRFError, match="不允许访问端口 3000"):
+        check_url("http://example.com:3000/feed", resolver=PUBLIC)
+
+
+def test_private_access_does_not_bypass_scheme_check(monkeypatch):
+    """放开内网只影响端口与地址判断，协议限制照旧。"""
+    monkeypatch.setenv("AIRSS_ALLOW_PRIVATE_NETWORKS", "1")
+    with pytest.raises(SSRFError, match="只允许抓取"):
+        check_url("ftp://127.0.0.1:3000/feed")
+
+
 def test_userinfo_is_rejected():
     """`https://example.com@127.0.0.1/` 在浏览器里主机是 127.0.0.1。"""
     with pytest.raises(SSRFError, match="用户名或密码"):

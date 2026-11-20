@@ -10,16 +10,20 @@
 
 from __future__ import annotations
 
+import html as html_lib
+import json
 import logging
 import re
 
 import httpx
+from collections.abc import Iterator
 from dataclasses import dataclass
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from selectolax.lexbor import LexborHTMLParser, LexborNode
 
 from airss.feed.fetch import fetch
+from airss.feed.sanitize import NOISE_SELECTORS, sanitize_fragment
 from airss.store.clock import Clock, to_iso
 from airss.store.db import Database
 
@@ -76,37 +80,40 @@ CONTENT_SELECTORS = (
     "main",
 )
 
-# 明确的噪音：导航、分享栏、相关阅读、评论。抽到正文后从这里删。
-NOISE_SELECTORS = (
-    "script",
-    "style",
-    "noscript",
-    "iframe",
-    "form",
-    "nav",
-    "aside",
-    "footer",
-    "header",
-    ".advertisement",
-    ".ads",
-    ".share",
-    ".social",
-    ".comments",
-    ".related",
-    ".newsletter",
-    ".author-info",
-    ".author-card",
-    ".share-box",
-    ".social-share",
-    ".post-actions",
-    ".qr-code",
-    ".reward",
-)
+# 明确的噪音（导航、分享栏、相关阅读、隐藏块等）定义在 `airss.feed.sanitize`：
+# 抽取时用它清场，读取时还要再清一遍。见那边的 NOISE_SELECTORS。
+
 
 # 正文至少要这么多字符才认，否则认为抽失败了。中文短文章也在 100 字上下。
 MIN_CONTENT_CHARS = 100
 
 BLOCK_TAGS = ("p", "div", "section", "br", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote")
+
+# 播放器外壳。不少站点（BBC、CNN、各类 WordPress 视频主题）的播放器由 JS 挂载，
+# 静态 HTML 里只留一个空 div，真正的播放地址放在 JSON-LD 或接口里。抽取后这个
+# 空壳什么也不剩，正文看上去就像"这段内容丢了"。
+_MEDIA_PLACEHOLDER_SELECTORS = (
+    "[data-simorgh-media-loader]",
+    "[data-e2e*='media-player']",
+    "[data-video-player]",
+    "[data-audio-player]",
+    "[class*='media-player']",
+    "[class*='video-player']",
+    "[class*='audio-player']",
+)
+_MEDIA_PLACEHOLDER_SELECTOR = ", ".join(_MEDIA_PLACEHOLDER_SELECTORS)
+
+# 已经能播的元素。外壳里若已有其中之一就不动它——那是真播放器，不是空壳。
+_PLAYABLE_TAGS = ("video", "audio", "iframe", "object", "embed")
+
+# 空壳判定：去掉标记后剩不下几个字。有的站点会在 noscript 里放一句
+# "你的浏览器不支持播放"，不能因为有字就当成正文段落。
+_PLACEHOLDER_MAX_TEXT = 80
+
+_LD_SCRIPT_RE = re.compile(
+    r"""<script[^>]+type\s*=\s*["']application/ld\+json["'][^>]*>(.*?)</script>""",
+    re.S | re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -127,6 +134,10 @@ def extract(html: str, *, base_url: str | None = None) -> ExtractedContent | Non
     for selector in NOISE_SELECTORS:
         for node in tree.css(selector):
             node.decompose()
+
+    # 噪音删完之后再补播放器：补进来的 iframe 不能被下一步当成噪音删掉，
+    # 而 JSON-LD 里的地址本来也不在 body 里，顺序反过来就没得补了。
+    _restore_media_players(tree, html, base_url=base_url)
 
     best, weak = _pick_container(tree)
     if best is not None and not weak:
@@ -186,33 +197,168 @@ def _extract_with_readability(html: str, *, base_url: str | None) -> ExtractedCo
     return ExtractedContent(html=root.html or summary, text=text)
 
 
-def _strip_aspect_boxes(root: LexborNode) -> None:
-    """删掉图片占位盒上的百分比 padding。
+def _restore_media_players(
+    tree: LexborHTMLParser, raw_html: str, *, base_url: str | None
+) -> None:
+    """把 JS 播放器留下的空壳换成真能播的 iframe。
 
-    很多站点（BBC、Live Science 等）用「宽度百分比 padding + 绝对定位子元素」
-    撑出固定宽高比的图片占位盒：
+    处理两类页面：
 
-        <div style="padding-bottom:56.22%"><img style="position:absolute"></div>
+    1. 静态 HTML 里本来就写着 `<video>` / `<iframe>` 的：什么都不用做，
+       它们已经在树里了。
+    2. 播放器是 JS 挂载的：壳子是空的，地址只在 JSON-LD 的 `VideoObject` /
+       `AudioObject` 里（BBC 用的就是这套）。这种把它换成一个 iframe 指向
+       `embedUrl`，前端就能播。
 
-    这套写法依赖站点自己的样式表把 `<img>` 绝对定位到盒子里。抽正文只保留
-    结构、不保留样式表，绝对定位丢失后百分比 padding 就变成按容器宽度算的
-    空白高度——图片下方多出一整张图高的空白。
-
-    只处理同时含媒体元素的节点：百分比 padding 在纯文本块上可能是真的留白，
-    删掉会改变排版。处理后的 style 若为空就整个删掉，避免留下 `style=""`。
+    只在页面确实有媒体对象时才补；没有 JSON-LD 的页面完全不受影响。
     """
-    for node in root.css("[style]"):
-        style = node.attributes.get("style") or ""
-        if not _PERCENT_PADDING.search(style):
+    placeholders = _outermost(tree.css(_MEDIA_PLACEHOLDER_SELECTOR))
+    if not placeholders:
+        return
+    # 已经有能播的东西就别再插一个，否则同一段视频会出现两次。
+    if any(_has_playable(node) for node in placeholders):
+        return
+
+    media = _json_ld_media(raw_html)
+    if media is None:
+        return
+
+    kind, url = media
+    src = _absolute_url(url, base_url)
+    if src is None:
+        return
+
+    # 只替换第一个：一篇文章通常只有一个主媒体，补多个会打乱阅读位置。
+    target = placeholders[0]
+    tag = "audio" if kind == "audio" else "video"
+    iframe = LexborHTMLParser(f'<body><iframe src="{html_lib.escape(src, quote=True)}"></iframe></body>')
+    node = iframe.body.first_child if iframe.body is not None else None
+    if node is None:
+        return
+    node.attrs["loading"] = "lazy"
+    node.attrs["allowfullscreen"] = ""
+    if tag == "audio":
+        # 音频没有画面，给个低高度免得占掉半屏
+        node.attrs["height"] = "80"
+    target.replace_with(node)
+
+
+def _outermost(nodes: list[LexborNode]) -> list[LexborNode]:
+    """只留最外层。
+
+    同一个播放器往往同时命中三四个选择器（BBC 的壳子既匹配
+    `[data-simorgh-media-loader]` 又匹配 `[class*='media-player']`），
+    而且祖先与子孙都会被命中。全换一遍会插出好几个 iframe。
+    """
+    kept: list[LexborNode] = []
+    for node in nodes:
+        if any(_contains(ancestor, node) for ancestor in kept):
             continue
-        if not any(node.css(tag) for tag in _MEDIA_TAGS):
+        kept.append(node)
+    return kept
+
+
+def _contains(ancestor: LexborNode, node: LexborNode) -> bool:
+    """`node` 是不是 `ancestor` 的后代。
+
+    先比 mem_id：绝大多数情况直接命中。不同来源的节点 mem_id 未必可比，
+    再退回沿 parent 上溯。距离都很短（正文层级不超过十几层），够用。
+    """
+    if ancestor.mem_id == node.mem_id:
+        return True
+    current = node.parent
+    while current is not None:
+        if current.mem_id == ancestor.mem_id:
+            return True
+        current = current.parent
+    return False
+
+
+def _has_playable(node: LexborNode) -> bool:
+    for tag in _PLAYABLE_TAGS:
+        if node.css(tag):
+            return True
+    return False
+
+
+def _json_ld_media(raw_html: str) -> tuple[str, str] | None:
+    """从 JSON-LD 里找 `VideoObject` / `AudioObject` 的播放地址。
+
+    返回 `(kind, url)`，`kind` 是 `"video"` 或 `"audio"`。优先 `embedUrl`
+    （可直接放进 iframe），没有再看 `contentUrl`（裸媒体文件，浏览器能直接播）。
+    """
+    for block in _iter_json_ld(raw_html):
+        for node in _iter_ld_nodes(block):
+            kinds = _ld_types(node)
+            if not kinds & {"VideoObject", "AudioObject"}:
+                continue
+            for key in ("embedUrl", "embedURL", "contentUrl"):
+                value = node.get(key)
+                if isinstance(value, str) and value.strip():
+                    kind = "audio" if "AudioObject" in kinds else "video"
+                    return kind, value.strip()
+    return None
+
+
+def _iter_json_ld(raw_html: str) -> Iterator[object]:
+    """逐块解析页面里的 JSON-LD。
+
+    单块解析失败就跳过——SEO 插件生成的坏 JSON 很常见，不该拖累整页。
+    """
+    for match in _LD_SCRIPT_RE.finditer(raw_html):
+        payload = match.group(1).strip()
+        if not payload:
             continue
-        trimmed = _PERCENT_PADDING_DECL.sub(";", style)
-        trimmed = re.sub(r";{2,}", ";", trimmed).strip().strip(";").strip()
-        if trimmed:
-            node.attrs["style"] = trimmed
-        else:
-            del node.attrs["style"]
+        try:
+            yield json.loads(payload)
+        except (ValueError, TypeError):
+            continue
+
+
+def _iter_ld_nodes(data: object) -> Iterator[dict]:
+    """展开 JSON-LD 里的所有对象。
+
+    结构有三种：单个对象、对象数组、以及 `{"@graph": [...]}`。三种都要走。
+    """
+    if isinstance(data, list):
+        for item in data:
+            yield from _iter_ld_nodes(item)
+        return
+    if not isinstance(data, dict):
+        return
+    yield data
+    graph = data.get("@graph")
+    if isinstance(graph, list):
+        for item in graph:
+            yield from _iter_ld_nodes(item)
+
+
+def _ld_types(node: dict) -> set[str]:
+    kind = node.get("@type")
+    if isinstance(kind, str):
+        return {kind}
+    if isinstance(kind, list):
+        return {item for item in kind if isinstance(item, str)}
+    return set()
+
+
+def _absolute_url(value: str, base_url: str | None) -> str | None:
+    """把 JSON-LD 里的地址补全并与正文同源校验。
+
+    只接受 http/https，且必须能确定主机名——JSON-LD 是页面自己写的，
+    非技术作者完全可能填一个相对路径。`javascript:` 之类的一律拒绝，
+    消毒那边还会再挡一次，这里先挡是为了不留垃圾节点。
+    """
+    if not value:
+        return None
+    url = urljoin(base_url, value) if base_url else value
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return None
+    return url
 
 
 def _pick_container(tree: LexborHTMLParser) -> tuple[LexborNode | None, bool]:
@@ -341,9 +487,12 @@ def _absolutize_links(node: LexborNode, base_url: str | None) -> None:
         for attr in _LAZY_SRC_ATTRS:
             if attr in img.attributes:
                 img.attrs[attr] = final_src
-        # 避免第三方 CDN（如少数派、微信、知乎）因 Referer 拦截导致图片 403
+        # 少数派（cdnfile.sspai.com）这类图床只拦「完全没有 Referer」的请求：
+        # 不带 Referer 一律 403，带上任何来源（哪怕别的站点）都正常放行。
+        # 所以这里必须让浏览器照常发 Referer（只发 origin），
+        # 早先写的 no-referrer 正好命中它的拦截条件，图片全成裂图。
         img.attrs["loading"] = "lazy"
-        img.attrs["referrerpolicy"] = "no-referrer"
+        img.attrs["referrerpolicy"] = "strict-origin-when-cross-origin"
 
     for tag, attr in (("a", "href"), ("video", "src"), ("source", "src"), ("audio", "src")):
         for node_ in node.css(tag):
@@ -354,13 +503,23 @@ def _absolutize_links(node: LexborNode, base_url: str | None) -> None:
 
 async def get_content(db: Database, article_id: int) -> dict[str, object] | None:
     row = await db.fetch_one(
-        "SELECT html, text, source, fetched_at, error FROM article_contents WHERE article_id = ?",
+        """
+        SELECT c.html, c.text, c.source, c.fetched_at, c.error, a.url AS article_url
+        FROM article_contents c JOIN articles a ON a.id = c.article_id
+        WHERE c.article_id = ?
+        """,
         (article_id,),
     )
     if row is None:
         return None
+    # 相对地址必须以文章自身地址为基准。订阅源直出的 content:encoded 是原站
+    # 页面的片段，`<img src="/a.png">` 在浏览器里会解析成我们自己的 /a.png。
+    # 整页抽取那条路（_absolutize_links）已经处理过，这里补上 RSS 直出这条。
+    # 跟着一起 JOIN 出来而不是再查一次：批量报告会连着调几十次。
     return {
-        "html": clean_stored_html(row["html"]),
+        # html 要经过两道处理才交给前端：消毒（源里可能带 <script>/onerror）
+        # 与占位盒清洗。消毒必须在最后一步，否则清洗自己写出的属性也会被削掉。
+        "html": clean_stored_html(sanitize_fragment(row["html"], row["article_url"])),
         "text": row["text"],
         "source": row["source"],
         "fetched_at": row["fetched_at"],

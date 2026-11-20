@@ -7,7 +7,7 @@ import time
 import httpx
 import pytest
 
-from airss.feed import media
+from airss.feed import media, ssrf
 from tests.test_ssrf import fake_resolver
 
 RESOLVER = fake_resolver({"img.example.com": ["93.184.216.34"]})
@@ -22,6 +22,17 @@ def _reset_counter():
     media._total_bytes = None
     yield
     media._total_bytes = None
+
+
+@pytest.fixture(autouse=True)
+def _fake_dns(monkeypatch):
+    """把 SSRF 校验里的 DNS 查询接到测试映射上。
+
+    `fetch_media` 走的是 `fetch` → `check_url`，后者默认调用真实的
+    `socket.getaddrinfo`。没有这个桩，用例会因为本机解析不了
+    `img.example.com` 而失败——明明 HTTP 层已经被 MockTransport 接管了。
+    """
+    monkeypatch.setattr(ssrf.socket, "getaddrinfo", RESOLVER)
 
 
 def _fresh_db(tmp_path):
@@ -225,6 +236,96 @@ async def test_prune_respects_size_limit(tmp_path):
     assert len(remaining) == 1
     # 留下的是最新的那个
     assert remaining[0] == cached[-1].path
+
+
+async def test_force_refetch_does_not_inflate_total_bytes(tmp_path):
+    """force 刷新会覆盖同一个文件，占用统计不能把旧尺寸再算一遍。
+
+    只加不减的话，每次强制刷新都让 `_total_bytes` 虚涨一份，跑到配额就
+    触发 prune，把完全没用满的缓存删掉。
+    """
+    bigger = PNG + b"1" * 400
+    async with make_client({"img.example.com/a.png": (200, PNG, "image/png")}) as client:
+        media._client = client
+        await media.fetch_media(tmp_path, url="https://img.example.com/a.png", max_age_seconds=3600)
+        assert await media.total_bytes(tmp_path) == len(PNG)
+
+        # 源站换了更大的图，强制重抓
+        media._client = make_client(
+            {"img.example.com/a.png": (200, bigger, "image/png")}
+        )
+        async with media._client as client:
+            media._client = client
+            await media.fetch_media(
+                tmp_path,
+                url="https://img.example.com/a.png",
+                max_age_seconds=3600,
+                force=True,
+            )
+
+    assert await media.total_bytes(tmp_path) == len(bigger)
+
+
+async def test_refetch_with_changed_type_removes_stale_file(tmp_path):
+    """源站把 png 换成了 jpg：旧扩展名的文件要删掉，否则它永远不计入任何统计。"""
+    jpeg = JPEG + b"2" * 100
+    async with make_client({"img.example.com/a": (200, PNG, "image/png")}) as client:
+        media._client = client
+        first = await media.fetch_media(
+            tmp_path, url="https://img.example.com/a", max_age_seconds=3600
+        )
+    assert first is not None and first.path.suffix == ".png"
+
+    async with make_client({"img.example.com/a": (200, jpeg, "image/jpeg")}) as client:
+        media._client = client
+        second = await media.fetch_media(
+            tmp_path, url="https://img.example.com/a", max_age_seconds=3600, force=True
+        )
+
+    assert second is not None and second.path.suffix == ".jpg"
+    assert not first.path.exists(), "换了扩展名后旧文件应当被删掉"
+    assert await media.total_bytes(tmp_path) == len(jpeg)
+
+
+async def test_prune_does_not_double_count_freed_bytes(tmp_path):
+    """过期清理腾出的空间不能从容量配额里再扣一次。
+
+    两个过期文件 + 一个新鲜文件，配额足以容纳新鲜文件：删掉过期的之后
+    磁盘占用已经合规，新鲜的那个必须留下。
+    """
+    routes = {}
+    bodies = {}
+    for index in range(3):
+        name = f"/{index}.png"
+        body = PNG + bytes([index]) * 1000
+        bodies[name] = body
+        routes[f"img.example.com{name}"] = (200, body, "image/png")
+
+    async with make_client(routes) as client:
+        media._client = client
+        cached = []
+        for name in bodies:
+            item = await media.fetch_media(
+                tmp_path, url=f"https://img.example.com{name}", max_age_seconds=10**9
+            )
+            assert item is not None
+            cached.append(item)
+
+    import os
+
+    old = time.time() - 40 * 86400
+    fresh = cached[-1]
+    # 前两个过期，最后一个新鲜
+    for item in cached[:-1]:
+        os.utime(item.path, (old, old))
+
+    freed = await media.prune(
+        tmp_path, max_age_seconds=30 * 86400, max_bytes=fresh.size + 10
+    )
+
+    assert freed == sum(item.size for item in cached[:-1])
+    assert fresh.path.exists(), "配额够用时不该再删新鲜文件"
+    assert len(list(tmp_path.rglob("*.png"))) == 1
 
 
 async def test_prune_on_missing_dir_is_noop(tmp_path):

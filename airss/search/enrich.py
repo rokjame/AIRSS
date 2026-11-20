@@ -34,6 +34,10 @@ MAX_ENTITY_LENGTH = 64
 MAX_ENTITIES = 10
 VALID_KINDS = ("person", "org", "product", "place", "event", "other")
 
+# 连续这么多次拿不到结果就认为上游有问题，本轮不再继续。
+# 与 `airss/ai/titles.py` 的同名阈值保持一致，两个批量任务的行为要能对照。
+ENRICH_MAX_CONSECUTIVE_FAILURES = 3
+
 _TAG_NOISE = re.compile(r"[\s\u3000]+")
 
 
@@ -295,11 +299,20 @@ async def enrich_pending(
 
     processed = 0
     failed = 0
+    streak = 0
     for article_id in pending:
         result = await extract_one(db, service, article_id=article_id, now=now)
         if result is None:
             failed += 1
+            streak += 1
+            # 和标题翻译一样：连续失败基本是上游挂了或预算耗尽，
+            # 把剩下的一次性跑完只是刷一屏同样的警告。
+            # 用单独的 streak 而不是复用 failed——返回值要如实汇报总失败数。
+            if streak >= ENRICH_MAX_CONSECUTIVE_FAILURES:
+                log.info("内容增强连续失败 %d 次，本轮停止", streak)
+                break
         else:
+            streak = 0
             processed += 1
 
     return EnrichResult(processed=processed, failed=failed, skipped=0)

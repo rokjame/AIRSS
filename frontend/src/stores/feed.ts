@@ -56,6 +56,15 @@ export const useFeedStore = defineStore('feed', () => {
    */
   const searchQuery = ref('')
 
+  /**
+   * 当前标签筛选。空串表示不按标签筛。
+   *
+   * 标签和 scope/filter/searchQuery 一样是「筛选」而不是导航：它与范围、
+   * 过滤条件、搜索词都能叠加。点击列表卡片上的标签胶囊时设置，再次点击
+   * 同一个标签或点列表头的「清除」回到无标签状态。
+   */
+  const tag = ref('')
+
   /** 已读但还没被移除的条目：离开视图时才真正清掉 */
   const pinned = ref<Set<number>>(new Set())
   /** 用户正在读的文章，轮询结果里已读也不移除 */
@@ -72,7 +81,7 @@ export const useFeedStore = defineStore('feed', () => {
 
   const viewKey = computed(
     () =>
-      `${scope.value}|${feedId.value ?? ''}|${category.value}|${filter.value}|${searchQuery.value}`,
+      `${scope.value}|${feedId.value ?? ''}|${category.value}|${filter.value}|${searchQuery.value}|${tag.value}`,
   )
 
   const title = computed(() => {
@@ -119,6 +128,7 @@ export const useFeedStore = defineStore('feed', () => {
         category: category.value,
         filter: filter.value,
         q: searchQuery.value.trim() || undefined,
+        tag: tag.value || undefined,
       })
       // 用现有列表做基底：`filter=unread` 时服务端不再返回已读条目，
       // 但刚点开过的几条要留在原位（见 merge 的说明），必须从这里传进去
@@ -147,6 +157,7 @@ export const useFeedStore = defineStore('feed', () => {
         filter: filter.value,
         cursor: nextCursor.value,
         q: searchQuery.value.trim() || undefined,
+        tag: tag.value || undefined,
       })
       articles.value = appendPage(articles.value, page.articles)
       nextCursor.value = page.next_cursor
@@ -205,6 +216,7 @@ export const useFeedStore = defineStore('feed', () => {
     category?: string
     filter?: Filter
     query?: string
+    tag?: string
   }): Promise<void> {
     const before = viewKey.value
     if (next.scope !== undefined) scope.value = next.scope
@@ -212,6 +224,7 @@ export const useFeedStore = defineStore('feed', () => {
     if (next.category !== undefined) category.value = next.category
     if (next.filter !== undefined) filter.value = next.filter
     if (next.query !== undefined) searchQuery.value = next.query
+    if (next.tag !== undefined) tag.value = next.tag
     if (before !== viewKey.value) {
       pinned.value = new Set()
       articles.value = []
@@ -301,18 +314,29 @@ export const useFeedStore = defineStore('feed', () => {
     const before = article.is_read
     if (before === read) return
 
+    // 未读的定义是「既没读、也没隐藏」：隐藏过的文章本来就不计入角标，
+    // 给它标已读不能再减一次（服务端 set_state 用的是同一口径）。
+    const affectsUnread = !article.is_hidden
+    const beforeTotal = unreadTotal.value
+    const beforeFeedCount = unreadByFeed.value[article.feed_id] ?? 0
+
     // 先改本地：网络往返期间界面就已经是已读样式
     article.is_read = read
     if (read) {
       pinned.value.add(article.id)
-      unreadTotal.value = Math.max(0, unreadTotal.value - 1)
-      const count = unreadByFeed.value[article.feed_id] ?? 0
-      unreadByFeed.value = { ...unreadByFeed.value, [article.feed_id]: Math.max(0, count - 1) }
+      if (affectsUnread) {
+        unreadTotal.value = Math.max(0, beforeTotal - 1)
+        unreadByFeed.value = {
+          ...unreadByFeed.value,
+          [article.feed_id]: Math.max(0, beforeFeedCount - 1),
+        }
+      }
     } else {
       pinned.value.delete(article.id)
-      unreadTotal.value += 1
-      const count = unreadByFeed.value[article.feed_id] ?? 0
-      unreadByFeed.value = { ...unreadByFeed.value, [article.feed_id]: count + 1 }
+      if (affectsUnread) {
+        unreadTotal.value = beforeTotal + 1
+        unreadByFeed.value = { ...unreadByFeed.value, [article.feed_id]: beforeFeedCount + 1 }
+      }
     }
 
     try {
@@ -320,13 +344,10 @@ export const useFeedStore = defineStore('feed', () => {
     } catch (exc) {
       // 失败就回滚，别让界面显示一个服务端没有的状态
       article.is_read = before
-      if (read) {
-        pinned.value.delete(article.id)
-        unreadTotal.value += 1
-      } else {
-        pinned.value.add(article.id)
-        unreadTotal.value = Math.max(0, unreadTotal.value - 1)
-      }
+      if (read) pinned.value.delete(article.id)
+      else pinned.value.add(article.id)
+      unreadTotal.value = beforeTotal
+      unreadByFeed.value = { ...unreadByFeed.value, [article.feed_id]: beforeFeedCount }
       if (exc instanceof ApiError && exc.status === 401) session.invalidate()
       throw exc
     }
@@ -364,9 +385,25 @@ export const useFeedStore = defineStore('feed', () => {
   async function hide(article: Article): Promise<void> {
     const index = articles.value.findIndex((item) => item.id === article.id)
     if (index >= 0) articles.value.splice(index, 1)
+
+    // 未读定义为「既没读、也没隐藏」，隐藏一篇未读文章要同步减角标，
+    // 否则侧栏数字要等下一次轮询才对齐（服务端已经在 set_state 里减了）。
+    const wasUnread = !article.is_read && !article.is_hidden
+    const beforeTotal = unreadTotal.value
+    const beforeFeedCount = unreadByFeed.value[article.feed_id] ?? 0
+    if (wasUnread) {
+      unreadTotal.value = Math.max(0, unreadTotal.value - 1)
+      unreadByFeed.value = {
+        ...unreadByFeed.value,
+        [article.feed_id]: Math.max(0, beforeFeedCount - 1),
+      }
+    }
+
     try {
       await api.setState(article.id, { is_hidden: true })
     } catch (exc) {
+      unreadTotal.value = beforeTotal
+      unreadByFeed.value = { ...unreadByFeed.value, [article.feed_id]: beforeFeedCount }
       await loadArticles()
       if (exc instanceof ApiError && exc.status === 401) session.invalidate()
       throw exc
@@ -487,6 +524,7 @@ export const useFeedStore = defineStore('feed', () => {
     unreadByFeed.value = {}
     pinned.value = new Set()
     searchQuery.value = ''
+    tag.value = ''
     lastArticleSeq = -1
     lastUserSeq = -1
   }
@@ -507,6 +545,7 @@ export const useFeedStore = defineStore('feed', () => {
     category,
     filter,
     searchQuery,
+    tag,
     openArticleId,
     currentFeed,
     title,

@@ -160,6 +160,51 @@ async def test_favorite_does_not_change_unread(db, clock):
     assert st.is_favorite and not st.is_read
 
 
+async def test_hiding_an_unread_article_decrements_unread(db, clock):
+    """隐藏等于「不想再看到它」，与 recompute_unread 的口径一致。"""
+    user_id = await make_user(db)
+    feed_id = await make_feed(db, clock)
+    await subscribe(db, user_id=user_id, feed_id=feed_id, now=clock.now())
+    ids = await add_articles(db, clock, feed_id, 3)
+
+    delta = await set_state(db, user_id=user_id, article_id=ids[0], now_iso=ISO, is_hidden=True)
+    assert delta == -1
+    assert await unread_of(db, user_id, feed_id) == 2
+
+    # 取消隐藏要还原，否则用户取消隐藏后角标永远少一个
+    delta = await set_state(db, user_id=user_id, article_id=ids[0], now_iso=ISO, is_hidden=False)
+    assert delta == 1
+    assert await unread_of(db, user_id, feed_id) == 3
+
+
+async def test_hiding_a_read_article_does_not_touch_unread(db, clock):
+    """已读文章本来就不计未读，隐藏它不应再减一次。"""
+    user_id = await make_user(db)
+    feed_id = await make_feed(db, clock)
+    await subscribe(db, user_id=user_id, feed_id=feed_id, now=clock.now())
+    ids = await add_articles(db, clock, feed_id, 2)
+
+    await mark_read(db, user_id=user_id, article_id=ids[0], now_iso=ISO)
+    delta = await set_state(db, user_id=user_id, article_id=ids[0], now_iso=ISO, is_hidden=True)
+
+    assert delta == 0
+    assert await unread_of(db, user_id, feed_id) == 1
+
+
+async def test_mark_all_read_ignores_already_hidden(db, clock):
+    """隐藏文章不计未读，全读时不能再减一次。"""
+    user_id = await make_user(db)
+    feed_id = await make_feed(db, clock)
+    await subscribe(db, user_id=user_id, feed_id=feed_id, now=clock.now())
+    ids = await add_articles(db, clock, feed_id, 3)
+    await set_state(db, user_id=user_id, article_id=ids[0], now_iso=ISO, is_hidden=True)
+
+    changed = await mark_all_read(db, user_id=user_id, feed_ids=[feed_id], now_iso=ISO)
+
+    assert changed == 2
+    assert await unread_of(db, user_id, feed_id) == 0
+
+
 async def test_state_is_isolated_between_users(db, clock):
     """spec 5.11：A 已读不影响 B。"""
     alice = await make_user(db, "alice@e.com")

@@ -157,5 +157,9 @@ curl -X POST http://127.0.0.1:8080/api/feeds/1/refresh -b cookies.txt
 | `AIRSS_FETCH_CONCURRENCY` | `5` | 并发抓取数（1–32） |
 | `AIRSS_STATIC_DIR` | 自动查找 | 前端产物目录 |
 | `AIRSS_SHUTDOWN_TIMEOUT` | `25` | 优雅退出总超时（秒） |
+| `AIRSS_ALLOW_FAKE_IP` | `1` | 放行 Clash/TUN 的 Fake-IP 网段（`198.18.0.0/15`、`2001:2::/48`） |
+| `AIRSS_ALLOW_PRIVATE_NETWORKS` | `0` | 允许抓取内网地址；开启后端口白名单（80/443/8080/8443）同时失效 |
+
+`AIRSS_ALLOW_PRIVATE_NETWORKS=1` 意味着服务端可以请求任意内网地址，只在完全信任所有能加源的人时才开——否则等于把内网暴露给他们。
 
 解析顺序：命令行参数 > 环境变量 > 默认值。缺失 `AIRSS_DATA_DIR` 时进程直接退出并提示。

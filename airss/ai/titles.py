@@ -28,6 +28,8 @@ log = logging.getLogger(__name__)
 # 但也别一次几百条——失败时重试的代价随批量线性增长。
 TITLE_BATCH_LIMIT = 20
 TITLE_MAX_TOKENS = 200
+# 连续这么多次失败就认为上游有问题，本轮不再继续。
+TITLE_MAX_CONSECUTIVE_FAILURES = 3
 
 _CJK = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff]")
 _LATIN = re.compile(r"[A-Za-z]")
@@ -146,6 +148,7 @@ async def translate_pending(
     translated = 0
     failed = 0
     skipped = 0
+    streak = 0
     for article_id in ids:
         title = await _title_of(db, article_id)
         if title is None:
@@ -161,11 +164,14 @@ async def translate_pending(
             is None
         ):
             failed += 1
-            # 连续失败通常是上游或预算问题，继续只会把剩下的一次性烧完
-            if failed >= 3:
-                log.info("标题翻译连续失败 %d 次，本轮停止", failed)
+            streak += 1
+            # 连续失败通常是上游或预算问题，继续只会把剩下的一次性烧完。
+            # 计"连续"而不是累计：中间成功过就说明服务是通的，不该提前收工。
+            if streak >= TITLE_MAX_CONSECUTIVE_FAILURES:
+                log.info("标题翻译连续失败 %d 次，本轮停止", streak)
                 break
             continue
+        streak = 0
         translated += 1
 
     return TitleResult(translated=translated, failed=failed, skipped=skipped)
@@ -185,6 +191,7 @@ async def reset_translations(db: Database) -> int:
 
 __all__ = [
     "TITLE_BATCH_LIMIT",
+    "TITLE_MAX_CONSECUTIVE_FAILURES",
     "TITLE_MAX_TOKENS",
     "TitleResult",
     "looks_already_translated",

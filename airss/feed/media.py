@@ -321,13 +321,27 @@ async def fetch_media(
 
     ext = _TYPE_BY_EXT[content_type]
     target = _path_of(root, url, ext)
+
+    # 同一张图已经缓存过时，旧文件要么被 replace 覆盖，要么因为扩展名变了
+    # （源站把 png 换成了 webp）留在原地。两种都得从计数里扣掉旧尺寸：
+    # 只加不减会让每次 force 刷新都虚涨一份占用，最后触发没必要的 prune。
+    previous = _lookup(root, url)
+    stale = 0
+    if previous is not None:
+        stale = previous.size
+        if previous.path != target:
+            try:
+                previous.path.unlink()
+            except OSError:
+                stale -= previous.size
+
     try:
         await asyncio.to_thread(_write_atomic, target, result.body)
     except OSError as exc:
         log.warning("图片缓存写入失败 %s：%s", target, exc)
         return None
 
-    await _account(len(result.body))
+    await _account(len(result.body) - stale)
     return CachedMedia(path=target, content_type=content_type, size=len(result.body))
 
 
@@ -365,14 +379,19 @@ async def prune(root: Path, *, max_age_seconds: int, max_bytes: int) -> int:
         else:
             survivors.append((mtime, size, path))
 
-    # 仍然超出容量时按最旧优先删，直到回到配额内
+    # 仍然超出容量时按最旧优先删，直到回到配额内。
+    #
+    # 配额要跟**磁盘上还剩多少**比，而不是跟「配额减掉刚释放的字节」比：
+    # 后者会把过期清理腾出来的空间重复计入，导致明明已经回到配额内还要
+    # 继续删掉一批没过期的图。举例：配额 1000，过期 900、剩余 500，
+    # 删完过期后磁盘只有 500，已经合规；旧写法会拿 500 去和 100 比，
+    # 于是又白删 400 字节的新图。
     budget = max_bytes
     kept: list[tuple[float, int, Path]] = []
-    remaining = max(0, budget - freed)
     used = sum(size for _, size, _ in survivors)
-    if used > remaining:
+    if used > budget:
         for mtime, size, path in sorted(survivors):
-            if used <= remaining:
+            if used <= budget:
                 kept.append((mtime, size, path))
                 continue
             try:

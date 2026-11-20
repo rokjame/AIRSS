@@ -101,6 +101,8 @@ export interface Article {
   is_favorite: boolean
   is_read_later: boolean
   is_hidden: boolean
+  /** 抽取出的标签。列表页据此支持点标签筛选，但标签不进入导航 */
+  tags?: string[]
 }
 
 export interface ArticleContent {
@@ -640,7 +642,8 @@ export const api = {
     filter?: string
     cursor?: string | null
     limit?: number
-    tag?: string
+    /** `exactOptionalPropertyTypes` 下显式允许 undefined：调用方常直接传 `x || undefined` */
+    tag?: string | undefined
     /** `exactOptionalPropertyTypes` 下显式允许 undefined：调用方常直接传 `x || undefined` */
     q?: string | undefined
   }) => {

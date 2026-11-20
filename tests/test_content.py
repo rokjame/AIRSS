@@ -55,6 +55,133 @@ def test_extract_falls_back_to_paragraph_density():
     assert "甲" in result.text and "乙" in result.text
 
 
+# ---- 内嵌媒体 ----
+
+
+def test_extract_keeps_a_plain_iframe_in_the_body():
+    """正文里的 iframe 不该被当噪音删掉——它可能就是播放器本身。"""
+    html = (
+        "<html><body><article><p>"
+        + "正文内容。" * 60
+        + '</p><iframe src="https://www.youtube.com/embed/abc"></iframe></article></body></html>'
+    )
+    result = extract(html)
+    assert result is not None
+    assert "youtube.com/embed/abc" in result.html
+
+
+def test_extract_restores_js_player_from_json_ld():
+    """JS 挂载的播放器：静态 HTML 只有空壳，地址在 JSON-LD 里。
+
+    BBC 就是这个结构，早先抽完只剩一段文字，读者看不到视频。
+    """
+    ld = (
+        '<script type="application/ld+json">'
+        '{"@context":"http://schema.org","@type":"VideoObject",'
+        '"name":"标题","embedUrl":"https://www.bbc.com/ws/av-embeds/articles/x/p0pncw09/zh-hant"}'
+        "</script>"
+    )
+    html = (
+        "<html><head>"
+        + ld
+        + "</head><body><article><p>"
+        + "正文内容。" * 60
+        + '</p><figure><div data-simorgh-media-loader="inactive">'
+        '<div data-e2e="media-player" class="media-player">'
+        "<noscript>你的浏览器不支持播放</noscript></div></div>"
+        "<figcaption>视频说明</figcaption></figure></article></body></html>"
+    )
+    result = extract(html, base_url="https://www.bbc.com/zhongwen/articles/x/trad")
+    assert result is not None
+    assert "<iframe" in result.html
+    assert "av-embeds/articles/x/p0pncw09" in result.html
+    # 空壳里的 noscript 提示不该还留着，否则页面上会同时出现播放器和"不支持播放"
+    assert "你的浏览器不支持播放" not in result.html
+
+
+def test_extract_does_not_duplicate_existing_player():
+    """已经有 <video> 时不再插 iframe，否则同一段内容出现两次。"""
+    ld = (
+        '<script type="application/ld+json">'
+        '{"@type":"VideoObject","embedUrl":"https://www.bbc.com/embed/x"}'
+        "</script>"
+    )
+    html = (
+        "<html><head>"
+        + ld
+        + "</head><body><article><p>"
+        + "正文内容。" * 60
+        + '</p><figure><div data-e2e="media-player" class="media-player">'
+        '<video src="/clip.mp4" controls></video></div></figure></article></body></html>'
+    )
+    result = extract(html, base_url="https://www.bbc.com/a")
+    assert result is not None
+    assert result.html.count("<iframe") == 0
+    assert result.html.count("<video") == 1
+
+
+def test_extract_ignores_json_ld_without_a_media_type():
+    """普通 Article 的 JSON-LD 不该触发替换。"""
+    ld = '<script type="application/ld+json">{"@type":"NewsArticle","headline":"标题"}</script>'
+    html = (
+        "<html><head>"
+        + ld
+        + "</head><body><article><p>"
+        + "正文内容。" * 60
+        + '</p><div data-e2e="media-player" class="media-player"></div></article></body></html>'
+    )
+    result = extract(html, base_url="https://example.com/a")
+    assert result is not None
+    assert "<iframe" not in result.html
+
+
+def test_extract_handles_json_ld_graph_and_list():
+    """JSON-LD 有三种常见结构：单对象、数组、`@graph`。三种都要能找到。"""
+    for payload in (
+        '{"@graph":[{"@type":"NewsArticle"},{"@type":"VideoObject","embedUrl":"https://e.com/v"}]}',
+        '[{"@type":"NewsArticle"},{"@type":["VideoObject"],"embedUrl":"https://e.com/v"}]',
+    ):
+        ld = f'<script type="application/ld+json">{payload}</script>'
+        html = (
+            "<html><head>"
+            + ld
+            + "</head><body><article><p>"
+            + "正文内容。" * 60
+            + '</p><div data-e2e="media-player" class="media-player"></div></article></body></html>'
+        )
+        result = extract(html, base_url="https://e.com/article")
+        assert result is not None, payload
+        assert "https://e.com/v" in result.html, payload
+
+
+def test_extract_rejects_javascript_url_from_json_ld():
+    """JSON-LD 是页面自己写的，可能带伪协议。"""
+    ld = '<script type="application/ld+json">{"@type":"VideoObject","embedUrl":"javascript:alert(1)"}</script>'
+    html = (
+        "<html><head>"
+        + ld
+        + "</head><body><article><p>"
+        + "正文内容。" * 60
+        + '</p><div data-e2e="media-player" class="media-player"></div></article></body></html>'
+    )
+    result = extract(html, base_url="https://e.com/a")
+    assert result is not None
+    assert "javascript:" not in result.html
+
+
+def test_extract_handles_malformed_json_ld():
+    """SEO 插件生成的坏 JSON 很常见，不该拖垮整页抽取。"""
+    ld = '<script type="application/ld+json">{ broken json ,,, }</script>'
+    html = (
+        "<html><head>"
+        + ld
+        + "</head><body><article><p>" + "正文内容。" * 60 + "</p></article></body></html>"
+    )
+    result = extract(html)
+    assert result is not None
+    assert "正文内容" in result.text
+
+
 async def make_article(db, clock, url="https://example.com/post") -> int:
     from airss.feed.model import RawEntry
     from airss.feed.store import create_feed, get_feed, save_entries
@@ -257,7 +384,11 @@ def test_extract_prioritizes_specific_wangeditor_over_article_wrapper():
 
 
 def test_extract_adds_referrerpolicy_and_loading_to_images():
-    """提取正文时自动为图片注入 referrerpolicy='no-referrer'，避免第三方 CDN 防盗链拦截。"""
+    """提取正文时为图片注入 referrerpolicy，避免第三方 CDN 防盗链拦截。
+
+    少数派图床的拦截条件是「完全没有 Referer」：不带就 403，带任何来源都放行。
+    所以策略是照常发 origin，而不是 no-referrer。
+    """
     page = """
     <div class="article-content">
         <p>""" + "正文内容。" * 20 + """</p>
@@ -267,8 +398,52 @@ def test_extract_adds_referrerpolicy_and_loading_to_images():
     result = extract(page, base_url="https://sspai.com/post/118999")
     assert result is not None
     assert "https://cdnfile.sspai.com/2026/img.jpg" in result.html
-    assert 'referrerpolicy="no-referrer"' in result.html
+    assert 'referrerpolicy="strict-origin-when-cross-origin"' in result.html
     assert 'loading="lazy"' in result.html
+
+
+def test_extract_drops_hidden_author_card():
+    """少数派的作者悬浮卡片靠 aria-hidden + display:none 藏起来。
+
+    抽取时丢掉原站 CSS，它就会整块显形；不清掉的话正文开头会反复出现
+    「Matrix机器人 / 少数派成员 / 运行在 Matrix 上的机器人」，还带好几张
+    同一个头像的裂图。
+    """
+    body = "真正的正文第一段。" * 12
+    page = (
+        '<html><body><article class="normal-article">'
+        '<div class="article__header">'
+        '<div role="tooltip" aria-hidden="true" style="width:undefinedpx;display:none">'
+        "<span>Matrix机器人</span><span>少数派成员</span><span>运行在 Matrix 上的机器人</span>"
+        '<img src="https://cdnfile.sspai.com/avatar.jpg">'
+        "</div></div>"
+        f"<div class=\"article-body\"><p>{body}</p></div>"
+        "</article></body></html>"
+    )
+    result = extract(page, base_url="https://sspai.com/post/119184")
+    assert result is not None
+    assert "真正的正文第一段" in result.text
+    assert "Matrix机器人" not in result.text
+    assert "少数派成员" not in result.text
+    assert "avatar.jpg" not in result.html
+
+
+def test_extract_drops_recommendation_block():
+    """BBC 的「熱讀」把别的文章的图与标题整块插进正文，读者会以为是本文内容。"""
+    body = "正文段落内容。" * 12
+    page = (
+        "<html><body><article>"
+        f"<p>{body}</p>"
+        '<section data-e2e="recommendations-heading">'
+        '<a href="#end-of-recommendations">Skip 熱讀 and continue reading</a>'
+        "<ul><li>中国以AI奇境接待各国领袖</li></ul></section>"
+        f"<p>{body}</p>"
+        "</article></body></html>"
+    )
+    result = extract(page, base_url="https://www.bbc.com/zhongwen/articles/x/trad")
+    assert result is not None
+    assert "Skip" not in result.text
+    assert "中国以AI奇境接待各国领袖" not in result.text
 
 
 def test_extract_falls_back_to_readability_when_selectors_fail():

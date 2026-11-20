@@ -24,6 +24,7 @@ from airss.ai.prompts import Prompt
 from airss.ai.types import (
     FEATURE_SUMMARY,
     FEATURE_TRANSLATE,
+    AiError,
     Message,
     Provider,
     ProviderError,
@@ -38,10 +39,6 @@ log = logging.getLogger(__name__)
 MAX_INPUT_CHARS = 24_000
 DEFAULT_MAX_TOKENS = 1200
 TRANSLATE_MAX_TOKENS = 4000
-
-
-class AiError(RuntimeError):
-    """AI 相关错误的总基类，message 可直接展示。"""
 
 
 class AiNotConfigured(AiError):
