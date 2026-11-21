@@ -22,6 +22,7 @@ from urllib.parse import urljoin, urlsplit
 
 from selectolax.lexbor import LexborHTMLParser, LexborNode
 
+from airss.feed.blocks import needs_paragraph_recovery, recover_paragraphs
 from airss.feed.fetch import fetch
 from airss.feed.sanitize import NOISE_SELECTORS, sanitize_fragment
 from airss.store.clock import Clock, to_iso
@@ -111,15 +112,8 @@ _TELEGRAM_NOISE = (
 _TELEGRAM_MIN_CHARS = 10
 # 老版本抓 t.me 时唯一能拿到的文字，用来认出"存成正文的一排按钮"。
 _TELEGRAM_MENU_MARKERS = ("View In Channel", "View in Channel")
-# 一条消息的正文容器。正文用 <br> 分段、整体只有一个 div，前端只给 <p> 加
-# 首行缩进与段间距，所以抽取时要把它拆成真正的段落。
-# 实测 114 条消息：br 635 个、a 276 个、b 169 个，块级元素只有 9 个 blockquote
-# 与 2 个 div。
+# 一条消息的正文容器，只用来在媒体扫描时认出正文块。
 _TELEGRAM_TEXT_CLASS = "tgme_widget_message_text"
-# 这些块级元素自己就是一段，要原样保留；再往 <p> 里塞会嵌套两次。
-_KEPT_BLOCK_TAGS = frozenset({"blockquote", "pre", "table", "ul", "ol"})
-# 纯包装用的 div/span 要拆掉，里面的文字与 <br> 才能并进同一套段落切分。
-_FLAT_WRAPPER_TAGS = frozenset({"div", "p", "span", "section"})
 
 # 一条消息里的媒体块，按文档顺序取。图片用背景图铺；视频是 <video> 套在播放器
 # 链接里；文件/语音是文档卡片；投票是选项列表。
@@ -174,6 +168,9 @@ def extract(html: str, *, base_url: str | None = None) -> ExtractedContent | Non
     先走基于选择器打分的主路径；它只找到 <body> 这种兜底结果时，
     先让 readability 试一次——readability 能给出更干净的结构。
     两个都失败才算失败。
+
+    最后统一过一遍段落还原：扁平正文（只有 `<br>` 或成片 `<div>`）在这里切成
+    `<p>`，前端才有东西可套首行缩进与段间距。规则只看结构、不认站点。
     """
     tree = LexborHTMLParser(html)
 
@@ -193,11 +190,10 @@ def extract(html: str, *, base_url: str | None = None) -> ExtractedContent | Non
     if best is not None and not weak:
         _absolutize_links(best, base_url)
         _strip_aspect_boxes(best)
-        cleaned_html = best.html or ""
         text = _normalized_text(best)
         has_images = len(best.css("img")) > 0
         if len(text) >= MIN_CONTENT_CHARS or (has_images and len(text) >= 20):
-            return ExtractedContent(html=cleaned_html, text=text)
+            return _as_paragraphs(best.html or "", text)
 
     # 主路径只找到 <body>，交给 readability 试试能不能定到更精确的容器
     fallback = _extract_with_readability(html, base_url=base_url)
@@ -210,9 +206,16 @@ def extract(html: str, *, base_url: str | None = None) -> ExtractedContent | Non
         text = _normalized_text(best)
         has_images = len(best.css("img")) > 0
         if len(text) >= MIN_CONTENT_CHARS or (has_images and len(text) >= 20):
-            return ExtractedContent(html=best.html or "", text=text)
+            return _as_paragraphs(best.html or "", text)
 
     return None
+
+
+def _as_paragraphs(html: str, text: str) -> ExtractedContent:
+    """正文结构太扁时补出段落。绝大多数页面在这里原样返回。"""
+    if not needs_paragraph_recovery(html):
+        return ExtractedContent(html=html, text=text)
+    return ExtractedContent(html=recover_paragraphs(html), text=text)
 
 
 def telegram_widget_url(url: str) -> str | None:
@@ -291,50 +294,10 @@ def _telegram_paragraphs(node: LexborNode) -> str:
     Telegram 的正文是一整块 div，段落之间只有 `<br>`，而首行缩进与段间距都挂在
     `<p>` 上。原样搬过来读者会看到一坨没有段落、也没有缩进的文字。
 
-    `<blockquote>` 这类块级元素自己就是一段，原样留着；纯包装的 div/span 拆开，
-    里面的文字与 `<br>` 并进同一套切分。空段落（连续 `<br>`、只剩空白）丢掉。
+    具体切分规则在 `airss.feed.blocks`：那套规则不认站点，任何「没有段落」的
+    正文都走同一条路，这里只是把当前节点交给它。
     """
-    blocks: list[str] = []
-    buffer: list[str] = []
-
-    def flush() -> None:
-        html = "".join(buffer).strip()
-        buffer.clear()
-        if html and _has_visible_text(html):
-            blocks.append(f"<p>{html}</p>")
-
-    def walk(parent: LexborNode) -> None:
-        child = parent.first_child
-        while child is not None:
-            tag = str(child.tag or "")
-            if tag == "-text":
-                buffer.append(child.html or "")
-            elif tag == "br":
-                flush()
-            elif tag in _KEPT_BLOCK_TAGS:
-                flush()
-                blocks.append(child.html or "")
-            elif tag in _FLAT_WRAPPER_TAGS:
-                # span 是行内的，拆开后不能断段；div/p 即使没有 <br> 也是一段。
-                is_block = tag != "span" or child.css_first("br") is not None
-                walk(child)
-                if is_block:
-                    flush()
-            else:
-                buffer.append(child.html or "")
-            child = child.next
-
-    walk(node)
-    flush()
-    return "".join(blocks)
-
-
-def _has_visible_text(fragment: str) -> bool:
-    """这一小段 HTML 里有没有能读的字。只用来丢掉空段落。"""
-    tree = LexborHTMLParser(f"<body>{fragment}</body>")
-    if tree.body is None:
-        return False
-    return bool(_normalized_text(tree.body))
+    return recover_paragraphs(node.html or "")
 
 
 def _inside_text_block(node: LexborNode) -> bool:
@@ -498,7 +461,7 @@ def _extract_with_readability(html: str, *, base_url: str | None) -> ExtractedCo
     text = _normalized_text(root)
     if len(text) < MIN_CONTENT_CHARS:
         return None
-    return ExtractedContent(html=root.html or summary, text=text)
+    return _as_paragraphs(root.html or summary, text)
 
 
 def _restore_media_players(
@@ -820,20 +783,25 @@ async def get_content(db: Database, article_id: int) -> dict[str, object] | None
     # 页面的片段，`<img src="/a.png">` 在浏览器里会解析成我们自己的 /a.png。
     # 整页抽取那条路（_absolutize_links）已经处理过，这里补上 RSS 直出这条。
     # 跟着一起 JOIN 出来而不是再查一次：批量报告会连着调几十次。
-    #
-    # 老版 Telegram 正文的识别必须在消毒前做：消毒会剥掉所有 class
-    # （`sanitize._keep_class` 只留 language-* 与 math），消毒之后就再也看不出
-    # 这行是不是那个 div + `<br>` 的原始结构了。
+    html = clean_stored_html(sanitize_fragment(row["html"], row["article_url"]))
     return {
         # html 要经过两道处理才交给前端：消毒（源里可能带 <script>/onerror）
         # 与占位盒清洗。消毒必须在最后一步，否则清洗自己写出的属性也会被削掉。
-        "html": clean_stored_html(sanitize_fragment(row["html"], row["article_url"])),
+        # 段落还原放在最后：老数据里扁平的一整块（`<br>` 分行、每段一层 `<div>`）
+        # 读取时就能补出段落，不必等重抓。规则只看结构，见 airss.feed.blocks。
+        "html": _as_paragraph_html(html),
         "text": row["text"],
         "source": row["source"],
         "fetched_at": row["fetched_at"],
         "error": row["error"],
-        "unparagraphed": _is_unparagraphed_telegram_html(str(row["html"] or "")),
     }
+
+
+def _as_paragraph_html(html: str | None) -> str | None:
+    """正文结构太扁时补出段落。绝大多数正文在这里原样返回。"""
+    if not needs_paragraph_recovery(html):
+        return html
+    return recover_paragraphs(str(html))
 
 
 def clean_stored_html(html: str | None) -> str | None:
@@ -878,29 +846,17 @@ def needs_full_text(stored: dict[str, object] | None) -> bool:
     - `feed`：订阅源自己给了长文（content:encoded），也没必要抓。
     - `excerpt`：订阅源只给了摘要，需要补抓。
 
-    两种老版本存下的 Telegram 正文要自救重抓：
-    - 存成了一排操作按钮（Download / Context / Embed），点开是一片空白；
-    - 正文原样搬了 div 加一串 `<br>`，没有段落。首行缩进与段间距都挂在 `<p>`
-      上，这种正文挤成一整块，缩进和段距全都不生效。
+    唯一的例外是老版本把 Telegram 页面的操作按钮存成了正文：那时 source 也是
+    `fetch`，但内容只有一排 Download / Context / Embed，这种必须重抓。
+
+    「正文没有段落」不算在内：段落还原在读取侧做（见 `blocks.py`），老数据不用
+    联网重抓就能补出段落。
     """
     if stored is None or not stored.get("html"):
         return True
     if is_telegram_menu_text(str(stored.get("text") or "")):
         return True
-    # 老数据只能靠 get_content 在消毒前算好的标志位，净化后的 html 里
-    # 已经看不到小部件 class 了。
-    if stored.get("unparagraphed"):
-        return True
     return stored.get("source") == "excerpt"
-
-
-def _is_unparagraphed_telegram_html(html: str) -> bool:
-    """这版正文是不是老抽取留下的「div + `<br>`」Telegram 正文。
-
-    新抽取会把 `<br>` 拆成 `<p>`，产物里不会再出现 `tgme_widget_message_text`
-    这个类名；只要还在，就一定是老格式，重抓一次就能拿到带段落的版本。
-    """
-    return _TELEGRAM_TEXT_CLASS in html and "<p" not in html
 
 
 async def article_url(db: Database, article_id: int) -> str | None:

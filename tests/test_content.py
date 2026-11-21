@@ -783,42 +783,19 @@ def test_extract_does_not_emit_nested_telegram_text_twice():
     assert result.text.count("本条正文第一段") == 1
 
 
-def test_needs_full_text_recognises_unparagraphed_telegram_body():
-    """老版本存下的 div + <br> 正文没有段落，缩进不生效，要重抓。"""
+def test_needs_full_text_does_not_refetch_for_missing_paragraphs():
+    """段落缺失在读取侧就能补，不该为此联网重抓。"""
     from airss.feed.content import needs_full_text
 
-    # 判据在 get_content 里消毒前算好，needs_full_text 只读标志位：
-    # 消毒会把 class 全剥掉，净化后的 html 里已经看不出原始结构。
-    legacy = {
-        "html": "<div>第一段<br>第二段</div>",
+    flat = {
+        "html": "<p>第一段</p>",
         "text": "第一段 第二段",
         "source": "fetch",
-        "unparagraphed": True,
     }
-    assert needs_full_text(legacy) is True
-    fresh = {
-        "html": "<p>第一段</p><p>第二段</p>",
-        "text": "第一段 第二段",
-        "source": "fetch",
-        "unparagraphed": False,
-    }
-    assert needs_full_text(fresh) is False
-
-
-def test_unparagraphed_telegram_body_detection():
-    """只有「小部件 class + 一个 <p> 都没有」才算法老格式。"""
-    from airss.feed.content import _is_unparagraphed_telegram_html
-
-    assert (
-        _is_unparagraphed_telegram_html(
-            '<div class="tgme_widget_message_text js-message_text">第一段<br>第二段</div>'
-        )
-        is True
-    )
-    # 新版抽取的产物：拆成了段落，也不带小部件 class
-    assert _is_unparagraphed_telegram_html("<p>第一段</p><p>第二段</p>") is False
-    # 普通网站的正文不带这个 class，不该被当成老数据反复重抓
-    assert _is_unparagraphed_telegram_html("<div>一段話<br>另一段</div>") is False
+    assert needs_full_text(flat) is False
+    excerpt = {"html": "<p>摘要</p>", "text": "摘要", "source": "excerpt"}
+    assert needs_full_text(excerpt) is True
+    assert needs_full_text(None) is True
 
 
 def test_is_telegram_menu_text_spots_legacy_junk():
