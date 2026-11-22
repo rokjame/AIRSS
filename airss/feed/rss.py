@@ -19,6 +19,7 @@ from email.utils import parsedate_to_datetime
 import feedparser  # type: ignore[import-untyped]
 
 from airss.feed.model import EXCERPT_MAX_CHARS, FeedFormatError, ParsedFeed, RawEntry
+from airss.feed.titles import clean_feed_title, derive_title, has_meaningful_text
 
 log = logging.getLogger(__name__)
 
@@ -44,7 +45,7 @@ def parse(data: bytes, *, etag: str | None = None, modified: str | None = None) 
 
     feed = parsed.get("feed") or {}
     return ParsedFeed(
-        title=_text(feed.get("title")),
+        title=clean_feed_title(_text(feed.get("title")), _feed_author(feed)),
         link=_text(feed.get("link")) or None,
         description=_text(feed.get("subtitle") or feed.get("description")) or None,
         image_url=_feed_image(feed),
@@ -54,18 +55,44 @@ def parse(data: bytes, *, etag: str | None = None, modified: str | None = None) 
 
 def _entry(item: dict) -> RawEntry:
     content_html = _content_html(item)
+    summary = _summary(item)
     return RawEntry(
-        title=_text(item.get("title")),
+        title=_entry_title(item, summary, content_html),
         url=_text(item.get("link")) or None,
         guid=_text(item.get("id")) or _text(item.get("guid")) or None,
         published_at=_published(item),
         author=_text(item.get("author")) or None,
-        summary=_summary(item),
+        summary=summary,
         content_html=content_html,
         image_url=_entry_image(item, content_html),
         audio_url=_enclosure_url(item, "audio"),
         video_url=_enclosure_url(item, "video"),
     )
+
+
+def _entry_title(item: dict, summary: str | None, content_html: str | None) -> str:
+    """标题只剩表情和话题标签时，从摘要里找一句能当标题的话。
+
+    Telegram 频道常把「🖼 #News」这类分类标记填进 title，真正的新闻标题
+    在正文第一句。这不是某个源的特殊写法——任何源只要交出这种标题都应该被
+    修正，所以判断只看标题文本本身，不认域名。
+    """
+    raw = _text(item.get("title"))
+    if has_meaningful_text(raw):
+        return raw
+    for candidate in (summary, _plain_text(content_html)):
+        derived = derive_title(candidate or "")
+        if derived:
+            return derived
+    # 摘要也推不出来（纯图片帖、空帖）就把原标题留着，
+    # 至少还能看出这是一条带表情的消息，比留空好。
+    return raw
+
+
+def _plain_text(raw: str | None) -> str:
+    if not raw:
+        return ""
+    return html.unescape(_TAG_RE.sub(" ", str(raw))).strip()
 
 
 def _text(value: object) -> str:
@@ -142,6 +169,17 @@ def _summary(item: dict) -> str | None:
     if len(plain) > _MAX_SUMMARY_CHARS:
         plain = plain[:_MAX_SUMMARY_CHARS].rstrip() + "…"
     return plain or None
+
+
+def _feed_author(feed: dict) -> str:
+    """源的作者字段。RSSHub 的 Telegram 源把频道真名放在 itunes:author，
+    而 title 是「真名 - Telegram Channel」，用它剥掉平台后缀。"""
+    detail = feed.get("author_detail")
+    if isinstance(detail, dict):
+        name = _text(detail.get("name"))
+        if name:
+            return name
+    return _text(feed.get("author"))
 
 
 def _feed_image(feed: dict) -> str | None:
