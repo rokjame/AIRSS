@@ -83,10 +83,9 @@ const chineseVariantLabel = computed(() => {
 /**
  * 「更多」菜单的开合。
  *
- * 正文列是用户拖出来的，最窄只有 420px；十五个操作按钮即便全用图标也放不下。
- * 把提取全文、视图切换、简繁、朗读、知识库、原文、隐藏、AI 伴读收进菜单，
- * 首行只留每天都会点的那几个，这样任何宽度都是一行，也不会出现作者名
- * 独占一行、右边大片空白的情况。
+ * 正文列是用户拖出来的，最窄只有 420px。常用操作（提取全文、阅读模式、
+ * 简繁、朗读、打开原文）放在顶栏，其余低频项收进菜单；顶栏按钮在容器
+ * 窄于 @sm 时整组隐藏，此时同样的项会从菜单里出来，不会两头落空。
  */
 const moreOpen = ref(false)
 const moreEl = ref<HTMLElement | null>(null)
@@ -362,11 +361,13 @@ onBeforeUnmount(() => {
   <div class="@container border-b border-[var(--border-subtle)] bg-[var(--bg-surface-raised)]">
     <!--
       沉浸式阅读器顶栏。
-      正文列宽度是用户拖出来的，420px 宽的列里十几个按钮一行放不下。
-      低频操作已经收进右侧「更多」菜单，首行固定为一行：左边作者名（会截断），
-      右边 8 个常驻按钮 + 更多。容器够宽（@5xl）才把文字标签展开。
+      高度与全站 PageHeader 基准线 h-14 (56px) 对齐——正文顶栏和列表顶栏
+      并排站着，差 8px 会让人一眼看出没对齐。
+      正文列宽度是用户拖出来的，420px 宽的列里十几个按钮一行放不下：
+      常用的（提取全文、阅读模式、简繁、朗读、打开原文）只要有空间就直接露出，
+      更窄时自动隐回「更多」菜单，菜单里始终保留全量入口。
     -->
-    <div class="flex min-h-12 items-center justify-between gap-x-2 px-3 py-1 sm:px-4">
+    <div class="flex h-14 items-center justify-between gap-x-2 px-3 sm:px-4">
       <!-- 左侧：返回按钮 (移动端) 或 作者信息 (桌面端) -->
       <div class="flex items-center gap-2 min-w-0">
         <a-tooltip title="返回列表">
@@ -451,11 +452,90 @@ onBeforeUnmount(() => {
 
       <!--
         右侧：操作按钮组。
-        正文列宽度是用户拖出来的，最窄 420px。十五个按钮即便全用图标也放不下，
-        所以首行只留每天都会点的几个，其余收进「更多」；整组 shrink-0、不换行，
-        需要让位时让左边的作者名去截断，绝不把按钮挤到第二行。
+        整组 shrink-0、不换行；需要让位时让左边的作者名去截断，
+        绝不把按钮挤到第二行。常用项按容器宽度逐级露出（@sm → @lg），
+        收进去的那些在「更多」菜单里始终可用。
       -->
       <div class="flex shrink-0 items-center gap-1">
+        <!--
+          常用阅读操作：正文列够宽就直接露出来，不必每次展开「更多」。
+          用容器查询而不是视口查询——列宽是用户拖的，和窗口宽度没关系。
+        -->
+        <div class="hidden items-center gap-0.5 @sm:flex">
+          <a-tooltip v-if="article.url" :title="isFullFetched ? '重新提取全文' : '提取原网页全文'">
+            <button
+              type="button"
+              class="grid size-8 place-items-center rounded-xl text-xs transition-colors hover:bg-[var(--bg-surface-sunken)] cursor-pointer border border-transparent hover:border-[var(--border-subtle)] disabled:opacity-40 disabled:cursor-not-allowed"
+              :class="isFullFetched ? 'text-[var(--primary-color)]' : 'text-[var(--text-muted)] hover:text-[var(--primary-color)]'"
+              :disabled="fetchingFullContent"
+              :aria-label="isFullFetched ? '重新提取全文' : '提取全文'"
+              data-testid="quick-fetch-full"
+              @click="emit('fetchFullContent')"
+            >
+              <LoadingOutlined v-if="fetchingFullContent" class="animate-spin" />
+              <CheckCircleOutlined v-else-if="isFullFetched" />
+              <ThunderboltOutlined v-else />
+            </button>
+          </a-tooltip>
+
+          <a-tooltip :title="viewModeTitle">
+            <button
+              type="button"
+              class="hidden size-8 place-items-center rounded-xl text-xs transition-colors hover:bg-[var(--bg-surface-sunken)] cursor-pointer border border-transparent hover:border-[var(--border-subtle)] @sm:grid disabled:opacity-40"
+              :class="effectiveViewMode === 'webpage' ? 'text-[var(--primary-color)]' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'"
+              :disabled="viewModeSwitching"
+              :aria-label="effectiveViewMode === 'webpage' ? '当前原网页，切回纯正文' : '当前纯正文，查看原网页'"
+              data-testid="quick-view-mode"
+              @click="toggleViewMode()"
+            >
+              <GlobalOutlined v-if="effectiveViewMode === 'webpage'" />
+              <ReadOutlined v-else />
+            </button>
+          </a-tooltip>
+
+          <a-tooltip :title="chineseVariantTitle">
+            <button
+              type="button"
+              class="hidden size-8 place-items-center rounded-xl text-xs transition-colors hover:bg-[var(--bg-surface-sunken)] cursor-pointer border border-transparent hover:border-[var(--border-subtle)] @lg:grid"
+              :class="settings.chineseVariant !== 'original' ? 'text-[var(--primary-color)]' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'"
+              aria-label="简繁转换"
+              data-testid="quick-chinese-toggle"
+              @click="handleChineseToggle()"
+            >
+              <span class="text-[11px] font-bold leading-none">文</span>
+            </button>
+          </a-tooltip>
+
+          <a-tooltip :title="canSpeak ? (speaking ? '停止朗读' : '朗读全文') : '当前正文无法朗读'">
+            <button
+              type="button"
+              class="hidden size-8 place-items-center rounded-xl text-xs transition-colors hover:bg-[var(--bg-surface-sunken)] cursor-pointer border border-transparent hover:border-[var(--border-subtle)] @lg:grid disabled:opacity-40 disabled:cursor-not-allowed"
+              :class="speaking ? 'text-[var(--primary-color)]' : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'"
+              :disabled="!canSpeak"
+              :aria-label="speaking ? '停止朗读' : '朗读全文'"
+              data-testid="quick-speak"
+              @click="speak()"
+            >
+              <SoundOutlined />
+            </button>
+          </a-tooltip>
+
+          <a-tooltip v-if="article.url" title="打开原文（B）">
+            <a
+              :href="article.url"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="hidden size-8 place-items-center rounded-xl text-xs text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--primary-color)] cursor-pointer border border-transparent hover:border-[var(--border-subtle)] @lg:grid"
+              aria-label="打开原文"
+              data-testid="quick-open-original"
+            >
+              <LinkOutlined />
+            </a>
+          </a-tooltip>
+        </div>
+
+        <div class="hidden h-4 w-[1px] bg-[var(--border-subtle)] mx-0.5 shrink-0 @sm:block" />
+
         <!-- AI 摘要 -->
         <a-tooltip :title="summaryOpen ? '收起 AI 摘要' : '生成 AI 摘要'">
           <button
