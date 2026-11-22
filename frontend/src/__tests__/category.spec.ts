@@ -112,4 +112,48 @@ describe('category utility', () => {
     expect(tech?.feedCount).toBe(3)
     expect(tech?.children.length).toBe(2) // AI, 效率
   })
+
+  it('分类顺序跟随最靠前的源，而不是按名字重排', () => {
+    const makeSub = (feed_id: number, category: string, position: number): Subscription =>
+      ({
+        feed_id,
+        category,
+        position,
+        unread_count: 0,
+        custom_title: null,
+        created_at: '2026-01-01T00:00:00.000000Z',
+        view_mode: '',
+        feed: { id: feed_id, url: `https://example.com/${feed_id}`, title: `源${feed_id}` },
+      }) as unknown as Subscription
+
+    // 「读书」的源整体排在前面，「技术」在后：即使「技术」名字排序更靠前，
+    // 树上也应该把「读书」放上面——用户挪动源时期待分类跟着动。
+    const subs: Subscription[] = [
+      makeSub(1, '读书', 0),
+      makeSub(2, '读书/小说', 1),
+      makeSub(3, '技术/AI', 2),
+      makeSub(4, '技术/效率', 3),
+    ]
+
+    const { tree } = buildSubscriptionTree(subs)
+    expect(tree.map((n) => n.name)).toEqual(['读书', '技术'])
+    expect(tree[1]?.children.map((n) => n.name)).toEqual(['AI', '效率'])
+  })
+
+  it('同分类下调整 position 后源顺序随之变化', () => {
+    const makeSub = (feed_id: number, position: number): Subscription =>
+      ({
+        feed_id,
+        category: '技术',
+        position,
+        unread_count: 0,
+        custom_title: null,
+        created_at: '2026-01-01T00:00:00.000000Z',
+        view_mode: '',
+        feed: { id: feed_id, url: `https://example.com/${feed_id}`, title: `源${feed_id}` },
+      }) as unknown as Subscription
+
+    const { tree } = buildSubscriptionTree([makeSub(1, 0), makeSub(2, 1)])
+    expect(tree[0]?.position).toBe(0)
+  })
 })

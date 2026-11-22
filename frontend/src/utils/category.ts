@@ -22,6 +22,8 @@ export interface SubscriptionTreeNode {
   level: number // 1 ~ 5
   unreadCount: number
   feedCount: number
+  /** 该节点下最靠前的订阅的 position；没有订阅时是 Infinity。排序用。 */
+  position: number
   subs: Subscription[]
   children: SubscriptionTreeNode[]
 }
@@ -146,6 +148,7 @@ export function buildSubscriptionTree(
         level,
         unreadCount: 0,
         feedCount: 0,
+        position: Number.POSITIVE_INFINITY,
         subs: [],
         children: [],
       }
@@ -176,6 +179,9 @@ export function buildSubscriptionTree(
       if (!part) continue
       pathAcc = i === 0 ? part : `${pathAcc}/${part}`
       const node = findOrCreateNode(currentLevelNodes, part, pathAcc, i + 1)
+      // 节点的顺序跟着它最靠前的源走：用户把某个源拖到最前面，
+      // 它所在的分类也应该浮上去，否则拖了源却看不到视觉反馈。
+      if (sub.position < node.position) node.position = sub.position
       if (i === parts.length - 1) {
         node.subs.push(sub)
       }
@@ -198,13 +204,24 @@ export function buildSubscriptionTree(
     const childrenFeeds = node.children.reduce((sum, c) => sum + c.feedCount, 0)
     node.feedCount = directFeeds + childrenFeeds
 
-    node.children.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
+    node.children.sort(compareNodes)
   }
 
-  rootNodes.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
+  rootNodes.sort(compareNodes)
   for (const root of rootNodes) {
     finalizeNode(root)
   }
 
   return { tree: rootNodes, uncategorized }
+}
+
+/**
+ * 分类排序：先按 position，position 相同（例如都是空的分类）再按名字。
+ *
+ * 早先这里只按名字排，用户把源上移下移之后树纹丝不动，
+ * 看起来像"排序功能坏了"——其实源顺序变了，只是分类顺序没跟着变。
+ */
+function compareNodes(a: SubscriptionTreeNode, b: SubscriptionTreeNode): number {
+  if (a.position !== b.position) return a.position - b.position
+  return a.name.localeCompare(b.name, 'zh-CN')
 }

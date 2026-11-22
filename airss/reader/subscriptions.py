@@ -226,6 +226,90 @@ async def list_categories(db: Database, user_id: int) -> list[str]:
     return [str(row["category"]) for row in rows]
 
 
+def _rename_prefix_sync(
+    conn: sqlite3.Connection, user_id: int, old: str, new: str
+) -> int:
+    # 同时改自身与所有子分类：前缀必须连同分隔符一起替换，
+    # 否则「技术」改名成「科技」之后「技术评论/AI」也会被顺手改掉。
+    like_self = old
+    like_child = old + "/%"
+    rows = conn.execute(
+        "SELECT feed_id, category FROM subscriptions "
+        "WHERE user_id = ? AND (category = ? OR category LIKE ?)",
+        (user_id, like_self, like_child),
+    ).fetchall()
+    if not rows:
+        return 0
+    for row in rows:
+        current = str(row["category"])
+        renamed = new + current[len(old):] if len(current) > len(old) else new
+        conn.execute(
+            "UPDATE subscriptions SET category = ? WHERE user_id = ? AND feed_id = ?",
+            (renamed, user_id, int(row["feed_id"])),
+        )
+    return len(rows)
+
+
+async def rename_category(
+    db: Database, *, user_id: int, path: str, new_name: str
+) -> int:
+    """给分类的最后一段改名，子分类跟着改。返回受影响的订阅数。
+
+    分类只是订阅行上的字符串，没有独立的分类表——改名就是把这些行
+    的路径前缀换掉。这样不会留下"空分类"这种需要额外清理的中间态。
+    """
+    old = normalize_category(path)
+    if not old:
+        raise ValueError("根分类不能改名")
+    name = (new_name or "").strip()
+    if not name:
+        raise ValueError("分类名不能为空")
+    if "/" in name:
+        raise ValueError("分类名不能包含斜杠")
+
+    parts = old.split("/")
+    renamed = "/".join([*parts[:-1], name])
+    renamed = normalize_category(renamed)
+    if renamed == old:
+        return 0
+    return await db.run_write(_rename_prefix_sync, user_id, old, renamed)
+
+
+def _delete_category_sync(conn: sqlite3.Connection, user_id: int, path: str) -> int:
+    """删掉这一层，子孙分类各上提一级。"""
+    parent = path.rsplit("/", 1)[0] if "/" in path else ""
+    rows = conn.execute(
+        "SELECT feed_id, category FROM subscriptions "
+        "WHERE user_id = ? AND (category = ? OR category LIKE ?)",
+        (user_id, path, path + "/%"),
+    ).fetchall()
+    for row in rows:
+        current = str(row["category"])
+        if current == path:
+            target = parent
+        else:
+            tail = current[len(path) + 1:]
+            target = f"{parent}/{tail}" if parent else tail
+        conn.execute(
+            "UPDATE subscriptions SET category = ? WHERE user_id = ? AND feed_id = ?",
+            (target, user_id, int(row["feed_id"])),
+        )
+    return len(rows)
+
+
+async def delete_category(db: Database, *, user_id: int, path: str) -> int:
+    """删掉这一层分类，源不会被退订。
+
+    直接挂在它下面的源上提到父分类；子分类整体上提一级，
+    例如删「技术」时「技术/AI」变成「AI」。删掉源才是破坏性操作，
+    这里只调整归类，用户不必担心点一下就丢订阅。
+    """
+    old = normalize_category(path)
+    if not old:
+        raise ValueError("根分类不能删除")
+    return await db.run_write(_delete_category_sync, user_id, old)
+
+
 # 分类前缀匹配。用 substr 精确比对"前缀 + 分隔符"，而不是 LIKE：
 # LIKE '技术%' 会把"技术评论"也匹配进来，而用户显然认为是两个分类。
 # 同时要匹配分类本身（"技术"）与子分类（"技术/Python"）。

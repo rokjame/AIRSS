@@ -131,6 +131,24 @@ class OkResponse(BaseModel):
     feed_id: int = 0
 
 
+class CategoryRenameRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    # 完整路径，例如「技术/AI」；只改最后一段
+    path: str = Field(min_length=1, max_length=subs_store.MAX_CATEGORY_LENGTH)
+    name: str = Field(min_length=1, max_length=subs_store.MAX_CATEGORY_LENGTH)
+
+
+class CategoryDeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    path: str = Field(min_length=1, max_length=subs_store.MAX_CATEGORY_LENGTH)
+
+
+class CategoryChangeResponse(BaseModel):
+    affected: int = 0
+
+
 class DiscoverRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -403,6 +421,46 @@ async def remove_subscription(request: Request, feed_id: int, user: CurrentUser)
     db, _ = _ctx(request)
     if not await subs_store.unsubscribe(db, user_id=user.id, feed_id=feed_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="订阅不存在")
+
+
+@router.post("/subscriptions/categories/rename")
+async def rename_category(
+    request: Request, payload: CategoryRenameRequest, user: CurrentUser
+) -> CategoryChangeResponse:
+    """给分类改名，子分类跟着一起改。
+
+    「技术」改成「科技」时，「技术/AI」变成「科技/AI」：用户改的是这一层的
+    名字，不会想让子分类留在旧名字下面变成孤儿。
+    """
+    db, _ = _ctx(request)
+    try:
+        affected = await subs_store.rename_category(
+            db, user_id=user.id, path=payload.path, new_name=payload.name
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    if affected == 0:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="分类不存在")
+    return CategoryChangeResponse(affected=affected)
+
+
+@router.post("/subscriptions/categories/delete")
+async def delete_category(
+    request: Request, payload: CategoryDeleteRequest, user: CurrentUser
+) -> CategoryChangeResponse:
+    """删掉一层分类。订阅不会丢失，只是回到父分类。"""
+    db, _ = _ctx(request)
+    try:
+        affected = await subs_store.delete_category(db, user_id=user.id, path=payload.path)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    if affected == 0:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="分类不存在")
+    return CategoryChangeResponse(affected=affected)
 
 
 @router.get("/feeds/catalog")

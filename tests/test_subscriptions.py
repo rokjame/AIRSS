@@ -218,6 +218,116 @@ async def test_custom_title_override(db, clock):
     assert sub is not None and sub.custom_title is None
 
 
+# ---------- 分类改名 / 删除 ----------
+
+
+async def test_rename_category_renames_children_too(db, clock):
+    user_id = await make_user(db)
+    a = await make_feed(db, clock, "https://example.com/a")
+    b = await make_feed(db, clock, "https://example.com/b")
+    await subscribe(db, user_id=user_id, feed_id=a, category="技术", now=clock.now())
+    await subscribe(db, user_id=user_id, feed_id=b, category="技术/Python", now=clock.now())
+
+    affected = await subs.rename_category(db, user_id=user_id, path="技术", new_name="科技")
+
+    assert affected == 2
+    assert await subs.list_categories(db, user_id) == ["科技", "科技/Python"]
+
+
+async def test_rename_category_only_changes_last_segment(db, clock):
+    user_id = await make_user(db)
+    a = await make_feed(db, clock, "https://example.com/a")
+    b = await make_feed(db, clock, "https://example.com/b")
+    await subscribe(db, user_id=user_id, feed_id=a, category="技术/AI", now=clock.now())
+    await subscribe(db, user_id=user_id, feed_id=b, category="技术/AI/大模型", now=clock.now())
+
+    await subs.rename_category(db, user_id=user_id, path="技术/AI", new_name="机器学习")
+
+    assert await subs.list_categories(db, user_id) == ["技术/机器学习", "技术/机器学习/大模型"]
+
+
+async def test_rename_category_does_not_touch_similar_prefix(db, clock):
+    """「技术」改名不能顺手把「技术评论」也改掉——这是前后缀匹配最容易翻车的地方。"""
+    user_id = await make_user(db)
+    a = await make_feed(db, clock, "https://example.com/a")
+    b = await make_feed(db, clock, "https://example.com/b")
+    await subscribe(db, user_id=user_id, feed_id=a, category="技术", now=clock.now())
+    await subscribe(db, user_id=user_id, feed_id=b, category="技术评论", now=clock.now())
+
+    await subs.rename_category(db, user_id=user_id, path="技术", new_name="科技")
+
+    assert await subs.list_categories(db, user_id) == ["技术评论", "科技"]
+
+
+async def test_rename_category_rejects_bad_input(db, clock):
+    user_id = await make_user(db)
+    feed_id = await make_feed(db, clock)
+    await subscribe(db, user_id=user_id, feed_id=feed_id, category="技术", now=clock.now())
+
+    with pytest.raises(ValueError):
+        await subs.rename_category(db, user_id=user_id, path="", new_name="科技")
+    with pytest.raises(ValueError):
+        await subs.rename_category(db, user_id=user_id, path="技术", new_name="  ")
+    with pytest.raises(ValueError):
+        await subs.rename_category(db, user_id=user_id, path="技术", new_name="科技/AI")
+
+
+async def test_rename_unknown_category_reports_zero(db, clock):
+    user_id = await make_user(db)
+    assert await subs.rename_category(db, user_id=user_id, path="不存在", new_name="新名") == 0
+
+
+async def test_rename_category_is_per_user(db, clock):
+    mine = await make_user(db)
+    other = await make_user(db, email="b@e.com")
+    feed_id = await make_feed(db, clock)
+    await subscribe(db, user_id=mine, feed_id=feed_id, category="技术", now=clock.now())
+    await subscribe(db, user_id=other, feed_id=feed_id, category="技术", now=clock.now())
+
+    await subs.rename_category(db, user_id=mine, path="技术", new_name="科技")
+
+    assert await subs.list_categories(db, mine) == ["科技"]
+    assert await subs.list_categories(db, other) == ["技术"]
+
+
+async def test_delete_category_moves_feeds_to_parent(db, clock):
+    user_id = await make_user(db)
+    a = await make_feed(db, clock, "https://example.com/a")
+    b = await make_feed(db, clock, "https://example.com/b")
+    await subscribe(db, user_id=user_id, feed_id=a, category="技术", now=clock.now())
+    await subscribe(db, user_id=user_id, feed_id=b, category="技术/Python", now=clock.now())
+
+    affected = await subs.delete_category(db, user_id=user_id, path="技术")
+
+    assert affected == 2
+    # 直接挂着的源回到根，子分类整体上提一级
+    assert await subs.list_categories(db, user_id) == ["Python"]
+    subs_a = await subs.get_subscription(db, user_id, a)
+    assert subs_a is not None and subs_a.category == ""
+
+
+async def test_delete_category_keeps_subscriptions(db, clock):
+    user_id = await make_user(db)
+    feed_id = await make_feed(db, clock)
+    await subscribe(db, user_id=user_id, feed_id=feed_id, category="新闻", now=clock.now())
+
+    await subs.delete_category(db, user_id=user_id, path="新闻")
+
+    # 分类没了，订阅还在
+    assert await subs.get_subscription(db, user_id, feed_id) is not None
+
+
+async def test_delete_root_category_is_rejected(db, clock):
+    user_id = await make_user(db)
+    with pytest.raises(ValueError):
+        await subs.delete_category(db, user_id=user_id, path="")
+
+
+async def test_delete_unknown_category_reports_zero(db, clock):
+    user_id = await make_user(db)
+    assert await subs.delete_category(db, user_id=user_id, path="不存在") == 0
+
+
 # ---------- 打开方式 ----------
 
 

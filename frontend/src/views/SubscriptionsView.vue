@@ -24,12 +24,14 @@ import {
   Tag as ATag,
   Popconfirm as APopconfirm,
   Tooltip as ATooltip,
+  Modal as AModal,
   message,
 } from 'ant-design-vue'
 
 import PageHeader from '@/components/PageHeader.vue'
 import SubCategoryTreeItem from '@/components/SubCategoryTreeItem.vue'
 import FeedFavicon from '@/components/FeedFavicon.vue'
+import CategoryPicker from '@/components/CategoryPicker.vue'
 import { api, ApiError, type CatalogItem, type DiscoveredFeed, type Feed, type Subscription } from '@/api'
 import { useFeedStore } from '@/stores/feed'
 import { useSessionStore } from '@/stores/session'
@@ -110,6 +112,24 @@ function selectCategory(catKey: string): void {
     category.value = ''
   }
 }
+
+/**
+ * 已有分类的完整路径（含中间层级），供输入框联想去重。
+ *
+ * 直接用树里的 fullPath：它已经在 buildSubscriptionTree 里规范化过（分隔符
+ * 统一成「/」、层级截到 5 级），比自己再切一遍字符串可靠。
+ */
+const categorySuggestions = computed<string[]>(() => {
+  const out: string[] = []
+  const walk = (nodes: typeof subTree.value.tree): void => {
+    for (const node of nodes) {
+      out.push(node.fullPath)
+      walk(node.children)
+    }
+  }
+  walk(subTree.value.tree)
+  return out.sort((a, b) => a.localeCompare(b, 'zh-CN'))
+})
 
 const url = ref('')
 const category = ref('')
@@ -300,28 +320,128 @@ async function toggleListed(feed: Feed): Promise<void> {
   }
 }
 
+/* ---------- 分类改名 / 删除 ---------- */
+
+const renameOpen = ref(false)
+const renamePath = ref('')
+const renameValue = ref('')
+const renaming = ref(false)
+
+function startRenameCategory(path: string): void {
+  renamePath.value = path
+  // 只让用户改最后一段：路径前缀是层级关系，不是名字的一部分
+  const segments = path.split('/')
+  renameValue.value = segments[segments.length - 1] || path
+  renameOpen.value = true
+}
+
+async function submitRenameCategory(): Promise<void> {
+  const name = renameValue.value.trim()
+  if (!name || renaming.value) return
+  if (name.includes('/')) {
+    message.error('分类名不能包含斜杠，改层级请用「编辑分类」')
+    return
+  }
+  renaming.value = true
+  try {
+    await api.renameCategory(renamePath.value, name)
+    renameOpen.value = false
+    await feeds.refreshAll()
+    // 选中项跟着改名，否则筛选栏会指向一个已经不存在的分类
+    if (selectedCategoryKey.value === renamePath.value) {
+      selectedCategoryKey.value = renamePath.value.split('/').slice(0, -1).concat(name).join('/')
+    }
+    message.success('分类已重命名')
+  } catch (err) {
+    message.error(err instanceof ApiError ? err.message : '重命名失败')
+  } finally {
+    renaming.value = false
+  }
+}
+
+const deleteOpen = ref(false)
+const deletePath = ref('')
+const deleteFeedCount = ref(0)
+const deleting = ref(false)
+
+function startDeleteCategory(path: string): void {
+  deletePath.value = path
+  deleteFeedCount.value = (feeds.subscriptions || []).filter((s) =>
+    matchesCategoryPrefix((s.category || '').trim(), path),
+  ).length
+  deleteOpen.value = true
+}
+
+async function submitDeleteCategory(): Promise<void> {
+  if (deleting.value) return
+  deleting.value = true
+  try {
+    await api.deleteCategory(deletePath.value)
+    deleteOpen.value = false
+    if (
+      selectedCategoryKey.value === deletePath.value ||
+      selectedCategoryKey.value.startsWith(deletePath.value + '/')
+    ) {
+      selectedCategoryKey.value = '__all__'
+    }
+    await feeds.refreshAll()
+    message.success('分类已删除，订阅源回到上一级')
+  } catch (err) {
+    message.error(err instanceof ApiError ? err.message : '删除分类失败')
+  } finally {
+    deleting.value = false
+  }
+}
+
 function canMove(sub: Subscription, delta: number): boolean {
-  const index = feeds.subscriptions.findIndex((item) => item.feed_id === sub.feed_id)
+  const siblings = siblingsOf(sub)
+  const index = siblings.findIndex((item) => item.feed_id === sub.feed_id)
   if (index === -1) return false
   const target = index + delta
-  return target >= 0 && target < feeds.subscriptions.length
+  return target >= 0 && target < siblings.length
+}
+
+/**
+ * 同分类内的兄弟订阅，按现有 position 排。
+ *
+ * 排序只在分类内部有意义：把源上移一位不该把它挪到另一个分类里去，
+ * 所以这里先按分类筛一遍再算相邻关系。
+ */
+function siblingsOf(sub: Subscription): Subscription[] {
+  const own = (sub.category || '').trim()
+  return (feeds.subscriptions || [])
+    .filter((item) => (item.category || '').trim() === own)
+    .sort((a, b) => a.position - b.position || a.feed_id - b.feed_id)
 }
 
 async function move(sub: Subscription, delta: number): Promise<void> {
-  const index = feeds.subscriptions.findIndex((item) => item.feed_id === sub.feed_id)
+  const siblings = siblingsOf(sub)
+  const index = siblings.findIndex((item) => item.feed_id === sub.feed_id)
   if (index === -1) return
   const target = index + delta
-  if (target < 0 || target >= feeds.subscriptions.length) return
+  if (target < 0 || target >= siblings.length) return
 
-  const list = [...feeds.subscriptions]
-  const removed = list.splice(index, 1)[0]
+  const reordered = [...siblings]
+  const removed = reordered.splice(index, 1)[0]
   if (!removed) return
-  list.splice(target, 0, removed)
-  feeds.subscriptions = list
+  reordered.splice(target, 0, removed)
+
+  // 乐观更新本地顺序，避免点一下等一圈接口才动
+  const others = (feeds.subscriptions || []).filter(
+    (item) => (item.category || '').trim() !== (sub.category || '').trim(),
+  )
+  feeds.subscriptions = [
+    ...others,
+    ...reordered.map((item, i) => ({ ...item, position: i })),
+  ]
 
   try {
-    await api.updateSubscription(sub.feed_id, { position: target })
-  } catch {
+    // position 是分类内相对序号：重新编号整组，否则两次移动之后会出现并列值
+    await Promise.all(
+      reordered.map((item, i) => api.updateSubscription(item.feed_id, { position: i })),
+    )
+  } catch (err) {
+    message.error(err instanceof ApiError ? err.message : '排序失败')
     await feeds.refreshAll()
   }
 }
@@ -436,6 +556,8 @@ function failureLabel(feed: Feed): string {
             :expanded-keys="categoryTreeExpanded"
             @select="(k) => { switchTab('mine'); selectCategory(k); }"
             @toggle="toggleCategoryExpand"
+            @rename="startRenameCategory"
+            @remove="startDeleteCategory"
           />
 
           <!-- 未分类分组 -->
@@ -493,12 +615,12 @@ function failureLabel(feed: Feed): string {
                   class="min-w-0 flex-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-sunken)] px-3.5 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--primary-color)] focus:bg-[var(--bg-surface-raised)] focus:ring-2 focus:ring-[var(--primary-color)]/20 spring-transition"
                   data-testid="add-url"
                 />
-                <input
+                <CategoryPicker
                   v-model="category"
-                  type="text"
-                  placeholder="分类分组 (可选)"
-                  class="w-full md:w-44 shrink-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-sunken)] px-3.5 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--primary-color)] focus:bg-[var(--bg-surface-raised)] focus:ring-2 focus:ring-[var(--primary-color)]/20 spring-transition"
-                  data-testid="add-category"
+                  :suggestions="categorySuggestions"
+                  wrap-class="w-full md:w-44 shrink-0"
+                  input-class="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-sunken)] px-3.5 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--primary-color)] focus:bg-[var(--bg-surface-raised)] focus:ring-2 focus:ring-[var(--primary-color)]/20 spring-transition"
+                  testid="add-category"
                 />
                 <button
                   type="submit"
@@ -731,10 +853,13 @@ function failureLabel(feed: Feed): string {
                     class="mt-3 pt-3 border-t border-[var(--border-subtle)] flex gap-2 items-center"
                     @submit.prevent="saveEdit(sub)"
                   >
-                    <input
+                    <CategoryPicker
                       v-model="editCategory"
+                      :suggestions="categorySuggestions"
                       placeholder="修改分类"
-                      class="w-32 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-sunken)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--primary-color)] focus:bg-[var(--bg-surface-raised)] focus:ring-2 focus:ring-[var(--primary-color)]/20 spring-transition"
+                      wrap-class="w-32 shrink-0"
+                      input-class="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-sunken)] px-3 py-1.5 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--primary-color)] focus:bg-[var(--bg-surface-raised)] focus:ring-2 focus:ring-[var(--primary-color)]/20 spring-transition"
+                      testid="edit-category"
                     />
                     <input
                       v-model="editTitle"
@@ -864,5 +989,48 @@ function failureLabel(feed: Feed): string {
         </div>
       </main>
     </div>
+
+    <!-- 分类重命名 -->
+    <a-modal
+      v-model:open="renameOpen"
+      title="重命名分类"
+      :confirm-loading="renaming"
+      ok-text="保存"
+      cancel-text="取消"
+      @ok="submitRenameCategory"
+    >
+      <div class="py-2 space-y-3 text-xs">
+        <p class="text-[var(--text-muted)]">
+          「{{ renamePath }}」下的子分类会一起改名，订阅源不会变动。
+        </p>
+        <input
+          v-model="renameValue"
+          class="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs text-[var(--text-primary)] outline-none focus:border-[var(--primary-color)]"
+          placeholder="分类名"
+          data-testid="rename-category-input"
+          @keyup.enter="submitRenameCategory"
+        />
+      </div>
+    </a-modal>
+
+    <!-- 分类删除 -->
+    <a-modal
+      v-model:open="deleteOpen"
+      title="删除分类"
+      :confirm-loading="deleting"
+      ok-text="删除分类"
+      cancel-text="取消"
+      @ok="submitDeleteCategory"
+    >
+      <div class="py-2 space-y-3 text-xs">
+        <p class="text-[var(--text-primary)]">
+          确定删除分类「{{ deletePath }}」？
+        </p>
+        <p class="text-[var(--text-muted)]">
+          该分类下的 <strong>{{ deleteFeedCount }}</strong> 个订阅源会移动到上一级分类，
+          不会退订，文章也不受影响。
+        </p>
+      </div>
+    </a-modal>
   </div>
 </template>

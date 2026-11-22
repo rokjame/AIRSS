@@ -706,6 +706,10 @@ export const api = {
     changes: { category?: string; position?: number; custom_title?: string; view_mode?: string },
   ) => http.patch<Subscription>(`/api/subscriptions/${feedId}`, changes),
   unsubscribe: (feedId: number) => http.delete<void>(`/api/subscriptions/${feedId}`),
+  renameCategory: (path: string, name: string) =>
+    http.post<{ affected: number }>('/api/subscriptions/categories/rename', { path, name }),
+  deleteCategory: (path: string) =>
+    http.post<{ affected: number }>('/api/subscriptions/categories/delete', { path }),
   catalog: (q = '') => http.get<CatalogItem[]>(`/api/feeds/catalog?q=${encodeURIComponent(q)}`),
   setFeedVisibility: (feedId: number, changes: { listed?: boolean; public?: boolean }) =>
     http.patch<Feed>(`/api/feeds/${feedId}`, changes),
