@@ -272,6 +272,18 @@ MEDIA_MAX_AGE_DAYS = SettingSpec(
     dedicated_ui=True,
 )
 
+FULLTEXT_BACKFILL = SettingSpec(
+    key="fetch.auto_backfill_fulltext",
+    kind=KIND_BOOL,
+    default=True,
+    label="后台补齐正文",
+    description=(
+        "订阅源只给摘要时，入库后在后台逐篇抓取原文补全，打开文章时正文已在本地。"
+        "关闭后改为点开时才抓。"
+    ),
+    category=CATEGORY_STORAGE,
+)
+
 ALLOW_PRIVATE_NETWORKS = SettingSpec(
     key="fetch.allow_private_networks",
     kind=KIND_BOOL,
@@ -306,6 +318,7 @@ SETTINGS: tuple[SettingSpec, ...] = (
     MEDIA_ENABLED,
     MEDIA_MAX_SIZE_MB,
     MEDIA_MAX_AGE_DAYS,
+    FULLTEXT_BACKFILL,
     ALLOW_PRIVATE_NETWORKS,
     AI_CONFIG,
 )

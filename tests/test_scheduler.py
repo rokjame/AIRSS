@@ -304,6 +304,133 @@ async def test_stop_waits_for_running_pipeline(db: Database, clock) -> None:
     assert pipeline.finished
 
 
+class RecordingBackfill:
+    """只记调用次数；真补抓的挑篇与限量在 tests/test_backfill.py 里验。"""
+
+    def __init__(self, *, delay: float = 0.0) -> None:
+        self.calls = 0
+        self.delay = delay
+        self.finished = False
+
+    async def run_once(self) -> int:
+        import asyncio
+
+        self.calls += 1
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        self.finished = True
+        return 1
+
+
+@pytest.mark.asyncio
+async def test_run_once_kicks_backfill(db: Database, clock) -> None:
+    """巡检要顺手把正文补抓丢出去，不然新文章永远等用户点开才抓。"""
+    import asyncio
+
+    backfill = RecordingBackfill()
+    scheduler = Scheduler(db, clock, backfill=backfill)
+
+    await scheduler.run_once()
+    for _ in range(50):
+        if backfill.calls:
+            break
+        await asyncio.sleep(0.01)
+
+    assert backfill.calls == 1
+    await scheduler.stop()
+
+
+@pytest.mark.asyncio
+async def test_backfill_is_not_stacked_when_still_running(db: Database, clock) -> None:
+    """上一轮没跑完时再巡检，不能再起一条——否则会重复抓同一批。"""
+    import asyncio
+
+    backfill = RecordingBackfill(delay=0.2)
+    scheduler = Scheduler(db, clock, backfill=backfill)
+
+    await scheduler.run_once()
+    await scheduler.run_once()
+    await scheduler.run_once()
+    await scheduler.stop()
+
+    assert backfill.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_stop_waits_for_running_backfill(db: Database, clock) -> None:
+    """补抓在写 article_contents，关库之前必须等它写完。"""
+    backfill = RecordingBackfill(delay=0.05)
+    scheduler = Scheduler(db, clock, backfill=backfill)
+
+    await scheduler.run_once()
+    await scheduler.stop()
+
+    assert backfill.finished
+
+
+@pytest.mark.asyncio
+async def test_scheduler_works_without_backfill(db: Database, clock) -> None:
+    """没给 backfill（比如设置里关掉）时调度器照常跑，不该 NPE。"""
+    scheduler = Scheduler(db, clock)
+    assert await scheduler.run_once() == 0
+    await scheduler.stop()
+
+
+@pytest.mark.asyncio
+async def test_new_articles_trigger_backfill_immediately(
+    db: Database, clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """抓完源发现新文章就趁热补正文，不等下一轮巡检。
+
+    巡检间隔 30 秒，用户可能就在这半分钟里点开刚到的文章；
+    等巡检才补抓，他仍然要盯着外抓转圈。
+    """
+    import asyncio
+
+    feed_id = make_feed(db, "https://a.example/feed")
+
+    async def fake_refresh(database, fid, *, now, client=None, resolver=None, data_dir=None):  # noqa: ANN001, ANN202
+        return RefreshOutcome(feed_id=fid, ok=True, inserted=3)
+
+    monkeypatch.setattr(scheduler_mod.feed_refresh, "refresh_feed", fake_refresh)
+
+    backfill = RecordingBackfill()
+    scheduler = Scheduler(db, clock, backfill=backfill)
+    await scheduler.queue.acquire(feed_id)
+    await scheduler._fetch(feed_id, clock.now())
+
+    for _ in range(50):
+        if backfill.calls:
+            break
+        await asyncio.sleep(0.01)
+    assert backfill.calls == 1
+    await scheduler.stop()
+
+
+@pytest.mark.asyncio
+async def test_failed_or_empty_fetch_does_not_trigger_backfill(
+    db: Database, clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """没有新文章时不该白白多跑一次补抓巡检。"""
+    import asyncio
+
+    feed_id = make_feed(db, "https://a.example/feed")
+
+    async def fake_refresh(database, fid, *, now, client=None, resolver=None, data_dir=None):  # noqa: ANN001, ANN202
+        return RefreshOutcome(feed_id=fid, ok=True, inserted=0)
+
+    monkeypatch.setattr(scheduler_mod.feed_refresh, "refresh_feed", fake_refresh)
+
+    backfill = RecordingBackfill()
+    scheduler = Scheduler(db, clock, backfill=backfill)
+    await scheduler.queue.acquire(feed_id)
+    await scheduler._fetch(feed_id, clock.now())
+    await asyncio.sleep(0.05)
+
+    assert backfill.calls == 0
+    await scheduler.stop()
+
+
 @pytest.mark.asyncio
 async def test_cleanup_media_runs_even_when_cache_disabled(
     db: Database, clock, tmp_path, monkeypatch: pytest.MonkeyPatch

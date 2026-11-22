@@ -34,6 +34,7 @@ from airss.api import (
 from airss.api.static_files import register_static_routes
 from airss.ai.crypto import KEY_FILENAME, SecretBox
 from airss.config import Config, ConfigError, load_config
+from airss.feed.backfill import Backfill
 from airss.feed.scheduler import Scheduler
 from airss.feed import media
 from airss.feed import ssrf
@@ -142,16 +143,19 @@ def create_app(config: Config | None = None) -> FastAPI:
 
             # 调度器在最后启动：迁移完成、密钥就绪之后才开始碰数据
             pipeline = Pipeline(db, app.state.secret_box, clock=app.state.clock)
+            backfill = Backfill(db, app.state.clock)
             scheduler = Scheduler(
                 db,
                 app.state.clock,
                 concurrency=cfg.fetch_concurrency,
                 pipeline=pipeline,
+                backfill=backfill,
                 data_dir=cfg.data_dir,
             )
             scheduler.start(lifecycle)
             app.state.scheduler = scheduler
             app.state.pipeline = pipeline
+            app.state.backfill = backfill
 
             yield
         finally:

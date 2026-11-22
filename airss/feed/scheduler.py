@@ -56,6 +56,12 @@ class PostFetchPipeline(Protocol):
     async def run_once(self) -> "PipelineResult": ...
 
 
+class ContentBackfill(Protocol):
+    """正文补抓的形状。同上：测试里塞假对象，不必碰网络。"""
+
+    async def run_once(self) -> int: ...
+
+
 class Scheduler:
     """单进程抓取调度。
 
@@ -71,6 +77,7 @@ class Scheduler:
         concurrency: int = 5,
         tick_seconds: float = TICK_SECONDS,
         pipeline: PostFetchPipeline | None = None,
+        backfill: ContentBackfill | None = None,
         data_dir: Path | None = None,
     ) -> None:
         self.db = db
@@ -80,6 +87,8 @@ class Scheduler:
         # 入库后的 AI 管线（向量/标签/标题译文）。为 None 表示未配置，
         # 抓取照常进行——基础阅读不依赖 AI。
         self.pipeline = pipeline
+        # 正文补抓。为 None 表示关闭（设置里关掉后台补全，或测试没给）。
+        self.backfill = backfill
         # 图片缓存目录的父目录。为 None 时跳过图片回收（测试里通常不需要）
         self.data_dir = data_dir
         self._task: asyncio.Task[None] | None = None
@@ -87,6 +96,7 @@ class Scheduler:
         # 在途抓取：退出时要等它们写完，否则数据库会在写入途中被关掉
         self._fetch_tasks: set[asyncio.Task[None]] = set()
         self._pipeline_task: asyncio.Task[None] | None = None
+        self._backfill_task: asyncio.Task[None] | None = None
         # 清理单独一个槽位，不并进 _fetch_tasks：那个集合的语义是"在途抓取"，
         # 外部（含测试与 in_flight 计数）都按这个语义读它。
         self._cleanup_task: asyncio.Task[None] | None = None
@@ -126,6 +136,7 @@ class Scheduler:
                 task.cancel()
             self._task = None
         await self._drain_pipeline()
+        await self._drain_backfill()
         await self._drain_cleanup()
         await self._drain_optimize()
         await self._drain_fetches()
@@ -179,6 +190,23 @@ class Scheduler:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         self._pipeline_task = None
+
+    async def _drain_backfill(self) -> None:
+        """等正文补抓结束。
+
+        它同时在写 `article_contents`，属于数据库写入；连接关闭前必须结束。
+        一轮只有十来篇，正常几秒就完；等不到就取消，没抓完的下轮自会重来
+        （失败记录只写「抓到但失败」，取消不会留脏标记）。
+        """
+        task = self._backfill_task
+        if task is None or task.done():
+            return
+        try:
+            await asyncio.wait_for(task, timeout=SHUTDOWN_GRACE_SECONDS)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self._backfill_task = None
 
     async def _drain_fetches(self) -> None:
         """等在途抓取结束。
@@ -250,6 +278,34 @@ class Scheduler:
         except Exception:  # noqa: BLE001
             log.exception("入库管线失败，下轮重试")
 
+    def _kick_backfill(self) -> None:
+        """把正文补抓丢到后台。
+
+        与 AI 管线同样的道理：一次外网抓取要几百毫秒到几秒，写在巡检里
+        会把抓取调度整体拖慢。补抓自己查缺口、每轮有上限，重启不需要恢复。
+        """
+        if self.backfill is None:
+            return
+        if self._backfill_task is not None and not self._backfill_task.done():
+            return
+        task = asyncio.create_task(self._run_backfill(), name="airss-backfill")
+        self._backfill_task = task
+        task.add_done_callback(self._clear_backfill_task)
+
+    def _clear_backfill_task(self, task: asyncio.Task[None]) -> None:
+        if self._backfill_task is task:
+            self._backfill_task = None
+
+    async def _run_backfill(self) -> None:
+        if self.backfill is None:  # _kick_backfill 已判过，这里收窄类型
+            return
+        try:
+            await self.backfill.run_once()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            log.exception("正文补抓失败，下轮重试")
+
     async def run_once(self) -> int:
         """跑一轮巡检，返回本轮投递的源数。也用作测试入口。"""
         now = self.clock.now()
@@ -269,6 +325,7 @@ class Scheduler:
         # 用独立的 task 是为了让巡检间隔不被向量/抽取的耗时拖长——
         # 一次批量 embedding 可能几十秒，写在巡检里会让抓取调度整体变慢。
         self._kick_pipeline()
+        self._kick_backfill()
         self._kick_cleanup()
         self._kick_optimize()
         return dispatched
@@ -416,6 +473,10 @@ class Scheduler:
                     outcome.inserted,
                     outcome.updated,
                 )
+                if outcome.inserted:
+                    # 刚入库的文章趁热补抓：不然要等下一轮巡检（最长 30 秒），
+                    # 用户这会儿点开就得盯着外抓转圈。
+                    self._kick_backfill()
             else:
                 log.warning("源 %d 抓取失败：%s", feed_id, outcome.error)
         except asyncio.CancelledError:
