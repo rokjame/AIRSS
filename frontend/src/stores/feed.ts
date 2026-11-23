@@ -201,8 +201,17 @@ export const useFeedStore = defineStore('feed', () => {
    * 把服务端返回的一页合进现有列表。
    *
    * 服务端在 `filter=unread` 下不会再返回已读条目，但我们要让刚点过的
-   * 那几条留在原位，所以从 `pinned` 里补回来。位置按原有顺序插回，
-   * 不重新排序——排序一变用户就会找不到刚才那一行。
+   * 那几条留在原位，所以从 `pinned` 里补回来。
+   *
+   * 位置不能让两拨各拼一半：服务端给的是「最新的 N 条未读」，
+   * 本地的 pinned 里躺着更早读过、但用户还没离开视图的条目。之前是
+   * 「新条目整块放顶部 + 保留条目接在后面」，只要第一页里出现一条比
+   * pinned 更早的文章（比如已经翻过几页、或刚标读完一批），它就会被
+   * 摆到那些旧条目上面，看起来就是「3 小时前的排在 1 分钟前的前面」。
+   *
+   * 现在把合并后的整体按 (published_at, id) 重新排一次：pinned 只是
+   * 「还能留在列表里」，不再决定位置。同一秒内的多条按 id 倒序，
+   * 与服务端的次级排序一致。
    */
   function merge(existing: Article[], incoming: Article[]): Article[] {
     const byId = new Map(incoming.map((item) => [item.id, item]))
@@ -218,9 +227,27 @@ export const useFeedStore = defineStore('feed', () => {
         kept.push(item)
       }
     }
-    // 新入库的文章排在顶部，与服务端的倒序一致
-    const fresh = [...byId.values()]
-    return [...fresh, ...kept]
+    const merged = [...byId.values(), ...kept]
+    return sortByPublishedDesc(merged)
+  }
+
+  /**
+   * 与服务端一致的倒序：先按发布时间，同一时刻按 id。
+   *
+   * 解析不出的时间戳当作最旧，不能退回按 id 比——那条 id 往往很大，
+   * 会一路窜到列表最上面，把正常的时间顺序搅乱。
+   */
+  function sortByPublishedDesc(items: Article[]): Article[] {
+    const stamp = (item: Article): number => {
+      const value = Date.parse(item.published_at)
+      return Number.isFinite(value) ? value : Number.NEGATIVE_INFINITY
+    }
+    return [...items].sort((a, b) => {
+      const ta = stamp(a)
+      const tb = stamp(b)
+      if (ta !== tb) return tb - ta
+      return b.id - a.id
+    })
   }
 
   /** 换视图：清掉 pinned，从第一页重新拉 */
