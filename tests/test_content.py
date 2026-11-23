@@ -654,6 +654,40 @@ async def test_get_content_cleans_legacy_aspect_boxes(db, clock):
     assert stored["text"] == "正文内容。" * 60
 
 
+async def test_get_content_fills_missing_text_from_html(db, clock):
+    """v9 之前入库只写 html，text 列是空的。读取时补算，AI 才有正文可用。
+
+    补算必须走读取路径：AI 摘要、批量总结、阅读报告都只调 get_content，
+    让它们为历史文章重新联网抓一遍是不可接受的。
+    """
+    article_id = await make_article(db, clock)
+    await db.execute(
+        "INSERT INTO article_contents (article_id, html, text, source, fetched_at) "
+        "VALUES (?, ?, NULL, 'feed', '2026-01-01T00:00:00.000000Z')",
+        (article_id, "<p>第一段。</p><p>第二段。</p>"),
+    )
+
+    stored = await get_content(db, article_id)
+
+    assert stored is not None
+    assert stored["text"] == "第一段。\n\n第二段。"
+
+
+async def test_get_content_keeps_stored_text(db, clock):
+    """已经有 text 的行原样返回，不要用清洗后的 html 覆盖它。"""
+    article_id = await make_article(db, clock)
+    await db.execute(
+        "INSERT INTO article_contents (article_id, html, text, source, fetched_at) "
+        "VALUES (?, ?, ?, 'feed', '2026-01-01T00:00:00.000000Z')",
+        (article_id, "<p>清洗前</p>", "入库时的文本"),
+    )
+
+    stored = await get_content(db, article_id)
+
+    assert stored is not None
+    assert stored["text"] == "入库时的文本"
+
+
 # ---- Telegram 单帖 ----
 
 # t.me 单帖页的静态 HTML：正文由 JS 挂载，服务端只吐出这排按钮。

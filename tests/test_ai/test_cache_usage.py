@@ -348,6 +348,54 @@ async def test_upstream_failure_is_not_cached(
 
 
 @pytest.mark.asyncio
+async def test_empty_completion_is_not_cached(
+    db: Database, clock: FrozenClock, box: SecretBox
+) -> None:
+    """空返回不能进缓存。
+
+    推理模型把 max_tokens 花在思考上时，正文会被截成空串。缓存它等于
+    给这篇文钉死一个永久空摘要——用户换模型重新生成也会被"命中缓存"挡住。
+    """
+    upstream = FakeUpstream(lambda r: openai_completion(""))
+    service = make_service(db, clock, box, upstream)
+    values = {"title": "t", "body": "正文" * 40}
+
+    from airss.ai.types import ProviderError
+
+    with pytest.raises(ProviderError):
+        await service.run(
+            feature="summary", prompt=SUMMARY_SHORT, values=values, cache_content="正文" * 40
+        )
+
+    rows = await db.fetch_all("SELECT cache_key FROM ai_cache WHERE feature = 'summary'")
+    assert rows == []
+
+
+@pytest.mark.asyncio
+async def test_empty_stream_raises_instead_of_finishing_silently(
+    db: Database, clock: FrozenClock, box: SecretBox
+) -> None:
+    """流式一个字都没吐出来时，要报错而不是安静结束。
+
+    安静结束会让前端把空串当成功，界面上只剩一片空白，用户不知道发生了什么。
+    """
+    from tests.fake_upstream import openai_stream
+
+    upstream = FakeUpstream(lambda r: openai_stream([]))
+    service = make_service(db, clock, box, upstream)
+
+    from airss.ai.types import ProviderError
+
+    with pytest.raises(ProviderError):
+        async for _ in service.stream(
+            feature="summary",
+            prompt=SUMMARY_SHORT,
+            values={"title": "t", "body": "正文" * 40},
+        ):
+            pass
+
+
+@pytest.mark.asyncio
 async def test_purge_expired_only_removes_expired(
     db: Database, clock: FrozenClock
 ) -> None:

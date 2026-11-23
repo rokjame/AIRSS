@@ -37,7 +37,10 @@ log = logging.getLogger(__name__)
 
 # 单次输入的字符上限。超过就按段落截断，交给上层标注"内容被截断"。
 MAX_INPUT_CHARS = 24_000
-DEFAULT_MAX_TOKENS = 1200
+# 推理模型的思考过程也占 max_tokens。给 1200 时常见的结局是思考用掉
+# 八九百、正文被截断成空串，所以这里留足余量。它是上限不是花费：
+# 不需要这么多 token 的模型会提前收尾，不会因此多花钱。
+DEFAULT_MAX_TOKENS = 3000
 TRANSLATE_MAX_TOKENS = 4000
 
 
@@ -202,6 +205,11 @@ class AiService:
             usage=completion.usage,
             cached=False,
         )
+        if not completion.text:
+            # 空结果多半是推理模型把 max_tokens 全花在思考上，正文被截成空串。
+            # 这种结果既不能给用户看，更不能进缓存——缓存了就是永久空摘要，
+            # 连换模型重新生成都会被"命中缓存"挡住。
+            raise ProviderError("AI 服务没有返回内容，可能是模型把预算用在了推理上，请换一个模型重试")
         if key:
             await ai_cache.put(
                 self.db,
@@ -260,6 +268,12 @@ class AiService:
                 if chunk.text:
                     parts.append(chunk.text)
                     yield chunk.text
+            if finished and not parts:
+                # 一个字都没吐出来，多半是推理预算把正文挤没了。抛出去让
+                # 上层发一条 error 事件——比让用户看到一片空白强。
+                raise ProviderError(
+                    "AI 服务没有返回内容，可能是模型把预算用在了推理上，请换一个模型重试"
+                )
         finally:
             # 上游没给 usage（断开、老网关）就按已产出的文本估一个，
             # 否则反复"点开就关"可以无限消耗预算而不留痕迹

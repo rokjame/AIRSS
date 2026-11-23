@@ -22,6 +22,8 @@ log = logging.getLogger(__name__)
 COMPLETIONS_PATH = "/chat/completions"
 EMBEDDINGS_PATH = "/embeddings"
 TIMEOUT = 120.0
+# 连通性测试的预算。推理模型的思考过程也计入 max_tokens，给小了必然空返回。
+CHECK_MAX_TOKENS = 512
 
 
 class OpenAICompatibleProvider:
@@ -208,8 +210,17 @@ class OpenAICompatibleProvider:
         return vectors
 
     async def check(self) -> str:
-        """连通性测试：发一条极短请求，返回实际模型标识。"""
-        result = await self.complete([Message(role="user", content="说\"ok\"")], max_tokens=5)
+        """连通性测试：发一条极短请求，返回实际模型标识。
+
+        max_tokens 不能给小值：推理模型（DeepSeek、Nemotron 之类）会先把
+        预算烧在 reasoning 上，5 个 token 连一句"ok"都产不出来，测试就
+        会报成"服务返回了空结果"，看起来像配置填错了。
+        """
+        result = await self.complete(
+            [Message(role="user", content="说\"ok\"")], max_tokens=CHECK_MAX_TOKENS
+        )
+        if not result.text:
+            raise ProviderError("AI 服务没有返回任何内容，请检查模型名称是否可用")
         return result.model
 
 

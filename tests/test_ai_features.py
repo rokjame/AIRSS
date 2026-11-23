@@ -103,6 +103,19 @@ def seed_article(client: httpx.AsyncClient, *, body: str | None = None) -> int:
     return article_id
 
 
+def seed_article_with_legacy_content(client: httpx.AsyncClient, *, html: str) -> int:
+    """塞一篇只有 html、text 为 NULL 的文章（v9 之前入库的老数据长这样）。"""
+    article_id = seed_article(client)
+    db = db_of(client)
+    db.write_conn.execute(
+        "INSERT INTO article_contents (article_id, html, text, source, fetched_at)"
+        " VALUES (?, ?, NULL, 'feed', '2026-01-01T00:00:00.000000Z')",
+        (article_id, html),
+    )
+    db.write_conn.commit()
+    return article_id
+
+
 def fake_service(monkeypatch: pytest.MonkeyPatch, response_text: str = "摘要结果") -> FakeUpstream:
     """让 build_provider 造出打假上游的 provider。
 
@@ -142,6 +155,37 @@ async def test_summary_uses_cache_on_second_request(
     second = await client.post(f"/api/ai/articles/{article_id}/summary", json={})
     assert second.json()["cached"] is True
     assert upstream.calls == 1, "第二次不该再打上游"
+
+
+@pytest.mark.asyncio
+async def test_summary_reads_body_from_html_when_text_is_missing(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """老数据只写了 html，text 列是 NULL。
+
+    这种情况下摘要不能退回 RSS 摘要——RSS 那几百字和全文差得远，模型
+    只能给出泛泛的结论。读取侧要把 html 摊成纯文本补齐。
+    """
+    await login_admin(client)
+    await configure(client)
+    article_id = seed_article_with_legacy_content(
+        client,
+        html="<p>第一段讲的是芯片代工的产能缺口，订单已经排到明年。</p>"
+        "<p>第二段讲的是上游设备交期，同样受限于产能。</p>",
+    )
+    upstream = fake_service(monkeypatch)
+
+    response = await client.post(f"/api/ai/articles/{article_id}/summary", json={})
+    assert response.status_code == 200
+    assert response.json()["text"] == "摘要结果"
+
+    # 喂给模型的是正文，不是 RSS 摘要
+    import json as json_lib
+
+    sent = json_lib.loads(upstream.requests[-1].content)
+    prompt = sent["messages"][-1]["content"]
+    assert "芯片代工的产能缺口" in prompt
+    assert "这是摘要内容" not in prompt
 
 
 @pytest.mark.asyncio

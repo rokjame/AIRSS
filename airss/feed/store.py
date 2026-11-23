@@ -12,6 +12,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
 
+from airss.feed.blocks import plain_text
 from airss.feed.identity import article_unique_id
 from airss.feed.model import EXCERPT_MAX_CHARS, RawEntry
 from airss.store.clock import to_iso
@@ -19,7 +20,6 @@ from airss.store.db import Database
 
 log = logging.getLogger(__name__)
 
-_TAG_RE = re.compile(r"<[^>]+>")
 _SPACE_RE = re.compile(r"\s+")
 
 MAX_ENTRIES_PER_FETCH = 500
@@ -164,7 +164,7 @@ def _source_of(content_html: str) -> str:
     源里 content:encoded 的内容通常就是全文；description 里的通常是摘要。
     这里按纯文本长度区分，与解析层 EXCERPT_MAX_CHARS 用同一个阈值。
     """
-    plain = _SPACE_RE.sub(" ", _TAG_RE.sub(" ", content_html)).strip()
+    plain = _SPACE_RE.sub(" ", plain_text(content_html)).strip()
     return "feed" if len(plain) >= EXCERPT_MAX_CHARS else "excerpt"
 
 
@@ -278,16 +278,25 @@ def _save_entries_sync(
     # source 要区分"源真的给了全文"和"源只给了摘要"：后者记为 'excerpt'，
     # 这样 /content 才会去补抓原网页。以前一律写 'feed'，摘要就把补抓路径
     # 短路了，用户永远只能看到 RSS 摘要。
+    #
+    # text 必须和 html 一起写：AI 摘要把这一列直接喂模型，只写 html 会让
+    # 这些源的文章看起来"没有正文"，摘要只能退到 RSS 摘要上。
     contents = [
-        (id_by_uid[unique_id], entry.content_html, _source_of(entry.content_html), now_iso)
+        (
+            id_by_uid[unique_id],
+            entry.content_html,
+            plain_text(entry.content_html),
+            _source_of(entry.content_html),
+            now_iso,
+        )
         for unique_id, entry in zip(unique_ids, entries)
         if entry.content_html
     ]
     if contents:
         conn.executemany(
             """
-            INSERT INTO article_contents (article_id, html, source, fetched_at)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO article_contents (article_id, html, text, source, fetched_at)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(article_id) DO NOTHING
             """,
             contents,

@@ -4,7 +4,7 @@
 任何 Telegram 字样，确保逻辑没有被某个来源绑住。
 """
 
-from airss.feed.blocks import needs_paragraph_recovery, recover_paragraphs
+from airss.feed.blocks import needs_paragraph_recovery, plain_text, recover_paragraphs
 
 
 def test_detects_br_separated_flat_body():
@@ -93,3 +93,36 @@ def test_media_only_block_is_not_wrapped_in_paragraph():
     assert "<p><img" not in result
     assert '<img src="a.png">' in result
     assert "<p>文字一段。</p>" in result
+
+
+# ---------- 摊成纯文本 ----------
+
+
+def test_plain_text_keeps_paragraph_breaks_as_blank_lines():
+    """AI 摘要按空行累加段落，段落边界必须留住。"""
+    assert plain_text("<p>第一段。</p><p>第二段。</p>") == "第一段。\n\n第二段。"
+
+
+def test_plain_text_splits_on_br_and_div():
+    assert plain_text("第一段。<br>第二段。") == "第一段。\n\n第二段。"
+    assert plain_text("<div>第一段。</div><div>第二段。</div>") == "第一段。\n\n第二段。"
+
+
+def test_plain_text_unescapes_entities_and_squashes_spaces():
+    assert plain_text("<p>甲 &amp; 乙</p>") == "甲 & 乙"
+    assert plain_text("<p>  多   空格  </p>") == "多 空格"
+
+
+def test_plain_text_joins_inline_tags_without_breaking_line():
+    """行内标签两侧的文字属于同一段，不能被拆开。"""
+    assert plain_text("<p>前半<strong>中间</strong>后半</p>") == "前半 中间 后半"
+
+
+def test_plain_text_of_empty_or_media_only_html_is_empty():
+    assert plain_text("") == ""
+    assert plain_text(None) == ""
+    assert plain_text('<img src="a.png">') == ""
+
+
+def test_plain_text_drops_blank_lines():
+    assert plain_text("<p>第一段。</p><p></p><p>  </p><p>第二段。</p>") == "第一段。\n\n第二段。"

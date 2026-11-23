@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import httpx
 import pytest
 
@@ -190,3 +192,24 @@ async def test_timeout_becomes_readable_error() -> None:
     provider, _ = openai_provider(handler)
     with pytest.raises(ProviderError, match="超时"):
         await provider.complete(MESSAGES)
+
+
+@pytest.mark.asyncio
+async def test_check_rejects_empty_completion() -> None:
+    """连通性测试拿到空内容要报错，不能报"连接正常"。"""
+    provider, _ = openai_provider(lambda r: openai_completion(""))
+    with pytest.raises(ProviderError, match="没有返回任何内容"):
+        await provider.check()
+
+
+@pytest.mark.asyncio
+async def test_check_leaves_room_for_reasoning_tokens() -> None:
+    """连通性测试给推理模型留够预算。
+
+    5 个 token 连一句"ok"都产不出来：思考过程本身就要几百 token，
+    小额度会让配置正确的实例被判成"服务返回空结果"。
+    """
+    provider, upstream = openai_provider(lambda r: openai_completion("ok"))
+    await provider.check()
+    body = json.loads(upstream.requests[0].content)
+    assert body["max_tokens"] >= 256

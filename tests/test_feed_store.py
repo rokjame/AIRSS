@@ -217,6 +217,21 @@ async def test_content_is_saved_on_first_insert(db, clock):
     assert row["source"] == "feed"
 
 
+async def test_content_text_is_saved_with_paragraph_breaks(db, clock):
+    """text 必须和 html 一起写：AI 摘要把这一列直接喂模型。
+
+    只写 html 时这些源的文章看起来"没有正文"，摘要只能退到 RSS 摘要上。
+    """
+    feed_id = await make_feed(db, clock.now())
+    feed = await get_feed(db, feed_id)
+    html = "<p>第一段。</p><p>第二段。</p>"
+    await save_entries(db, feed, [entry(guid="a", content_html=html)], now=clock.now())
+
+    row = await db.fetch_one("SELECT text FROM article_contents")
+    assert row is not None
+    assert row["text"] == "第一段。\n\n第二段。"
+
+
 async def test_short_feed_content_is_marked_excerpt(db, clock):
     """RSS 只给摘要时必须标成 excerpt，否则补抓逻辑会以为已有全文。"""
     feed_id = await make_feed(db, clock.now())

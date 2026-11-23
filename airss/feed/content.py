@@ -22,7 +22,7 @@ from urllib.parse import urljoin, urlsplit
 
 from selectolax.lexbor import LexborHTMLParser, LexborNode
 
-from airss.feed.blocks import needs_paragraph_recovery, recover_paragraphs
+from airss.feed.blocks import needs_paragraph_recovery, plain_text, recover_paragraphs
 from airss.feed.fetch import fetch
 from airss.feed.sanitize import NOISE_SELECTORS, sanitize_fragment
 from airss.store.clock import Clock, to_iso
@@ -784,17 +784,27 @@ async def get_content(db: Database, article_id: int) -> dict[str, object] | None
     # 整页抽取那条路（_absolutize_links）已经处理过，这里补上 RSS 直出这条。
     # 跟着一起 JOIN 出来而不是再查一次：批量报告会连着调几十次。
     html = clean_stored_html(sanitize_fragment(row["html"], row["article_url"]))
+    body_html = _as_paragraph_html(html)
     return {
         # html 要经过两道处理才交给前端：消毒（源里可能带 <script>/onerror）
         # 与占位盒清洗。消毒必须在最后一步，否则清洗自己写出的属性也会被削掉。
         # 段落还原放在最后：老数据里扁平的一整块（`<br>` 分行、每段一层 `<div>`）
         # 读取时就能补出段落，不必等重抓。规则只看结构，见 airss.feed.blocks。
-        "html": _as_paragraph_html(html),
-        "text": row["text"],
+        "html": body_html,
+        # 老数据入库时只写了 html，text 列是空的（v9 之前 store 只写三列）。
+        # 在这里补算，AI 摘要 / 批量总结 / 阅读报告就不用为历史文章重新联网抓一遍。
+        "text": row["text"] or _text_of_html(body_html),
         "source": row["source"],
         "fetched_at": row["fetched_at"],
         "error": row["error"],
     }
+
+
+def _text_of_html(html: str | None) -> str | None:
+    """把正文 HTML 摊成纯文本，段落之间留空行。"""
+    if not html:
+        return None
+    return plain_text(str(html)) or None
 
 
 def _as_paragraph_html(html: str | None) -> str | None:

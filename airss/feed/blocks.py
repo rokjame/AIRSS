@@ -16,6 +16,7 @@ RSS 与网页里有两种很常见的扁平写法：
 
 from __future__ import annotations
 
+import html as html_lib
 import re
 
 from selectolax.lexbor import LexborHTMLParser, LexborNode
@@ -131,3 +132,46 @@ def _has_text(fragment: str) -> bool:
     # 常见实体也算有字（`&nbsp;` 之外的都是真实字符）
     text = text.replace("&nbsp;", " ")
     return bool(text.strip())
+
+
+# 块边界摊成空行，让下游能按段落累加截断。
+_SHOW_BREAK = re.compile(
+    r"(?i)<br\s*/?>|</(?:p|div|li|tr|h[1-6]|blockquote|section|article)\s*>"
+)
+
+
+def plain_text(fragment: str) -> str:
+    """把正文 HTML 摊成纯文本，段落之间留一个空行。
+
+    三个下游都直接把 `article_contents.text` 喂给模型：AI 摘要、批量总结、
+    阅读报告。它们截断时按空行累计段落，挤成一行就只能从句子中间硬切，
+    所以这里必须保住段落边界。
+    """
+    if not fragment:
+        return ""
+    spaced = _SHOW_BREAK.sub("\n\n", fragment)
+    text = html_lib.unescape(_TAG.sub(" ", spaced))
+    lines = (re.sub(r"[ \t\u00a0]+", " ", line).strip() for line in text.split("\n"))
+    return "\n\n".join(line for line in lines if line)
+
+
+# 块边界换成空行再剥标签，否则整篇正文会连成一行。空行不能省：
+# 摘要按段落累加截断，挤成一行就只能从句子中间硬切。
+_BLOCK_END = re.compile(
+    r"(?i)<(?:br|/p|/div|/li|/tr|/h[1-6]|/blockquote|/section|/article|/pre)\b[^>]*>"
+)
+_SPACES = re.compile(r"\s+")
+
+
+def text_of_html(fragment: str | None) -> str:
+    """把正文 HTML 摊成纯文本，段落之间留一个空行。
+
+    入库时和 html 一起存一份 `article_contents.text`：AI 摘要、批量总结、
+    阅读报告都直接把这一列喂给模型，只有 html 的话它们会以为这篇没有正文。
+    """
+    if not fragment:
+        return ""
+    spaced = _BLOCK_END.sub("\n\n", fragment)
+    text = html_lib.unescape(_TAG.sub(" ", spaced))
+    lines = (_SPACES.sub(" ", line).strip() for line in text.split("\n"))
+    return "\n\n".join(line for line in lines if line)

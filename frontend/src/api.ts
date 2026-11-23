@@ -890,7 +890,12 @@ export function streamPost(
         const parts = buffer.split('\n\n')
         buffer = parts.pop() ?? ''
         for (const part of parts) {
-          handleEvent(part, handlers)
+          if (handleEvent(part, handlers)) {
+            // error 帧：服务端出错后还会正常结束连接，继续读会再触发一次
+            // onDone，把刚写好的错误文案盖掉。done 帧：再读一次也是重复收尾。
+            void reader.cancel().catch(() => {})
+            return
+          }
         }
       }
       handlers.onDone()
@@ -911,7 +916,7 @@ function handleEvent(
     onDone: () => void
     onCitations?: (items: { index: number; text: string }[]) => void
   },
-): void {
+): boolean {
   let name = 'message'
   const data: string[] = []
   for (const line of block.split('\n')) {
@@ -920,7 +925,7 @@ function handleEvent(
     else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''))
   }
   const text = data.join('\n')
-  if (!text) return
+  if (!text) return false
 
   if (name === 'error') {
     try {
@@ -928,7 +933,7 @@ function handleEvent(
     } catch {
       handlers.onError('生成失败')
     }
-    return
+    return true
   }
   if (name === 'citations') {
     try {
@@ -937,11 +942,14 @@ function handleEvent(
     } catch {
       // 引用只是锦上添花，解析失败不影响已生成的回答
     }
-    return
+    return false
   }
   if (name === 'done') {
+    // done 帧已经代表收尾，读完就停：继续读到 EOF 会再触发一次 onDone，
+    // 调用方会把同一段结果处理两遍。
     handlers.onDone()
-    return
+    return true
   }
   handlers.onChunk(text)
+  return false
 }
