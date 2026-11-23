@@ -140,11 +140,11 @@ describe('category utility', () => {
     expect(tree[1]?.children.map((n) => n.name)).toEqual(['AI', '效率'])
   })
 
-  it('同分类下调整 position 后源顺序随之变化', () => {
-    const makeSub = (feed_id: number, position: number): Subscription =>
+  it('同分类下的源按 position 排，未分类源也按 position 排', () => {
+    const makeSub = (feed_id: number, position: number, category = '技术'): Subscription =>
       ({
         feed_id,
-        category: '技术',
+        category,
         position,
         unread_count: 0,
         custom_title: null,
@@ -153,7 +153,16 @@ describe('category utility', () => {
         feed: { id: feed_id, url: `https://example.com/${feed_id}`, title: `源${feed_id}` },
       }) as unknown as Subscription
 
-    const { tree } = buildSubscriptionTree([makeSub(1, 0), makeSub(2, 1)])
-    expect(tree[0]?.position).toBe(0)
+    // 接口返回的是「按分类名分组」的数组，跟 position 无关；树要按 position 重排。
+    const { tree, uncategorized } = buildSubscriptionTree([
+      makeSub(9, 4),
+      makeSub(7, 2),
+      makeSub(8, 3),
+      makeSub(30, 1, ''),
+      makeSub(31, 0, ''),
+    ])
+
+    expect(tree[0]?.subs.map((s) => s.feed_id)).toEqual([7, 8, 9])
+    expect(uncategorized.map((s) => s.feed_id)).toEqual([31, 30])
   })
 })

@@ -93,14 +93,24 @@ const totalUnreadCount = computed(() =>
 
 const activeSubs = computed<Subscription[]>(() => {
   const all = feeds.subscriptions || []
-  if (selectedCategoryKey.value === '__all__') return all
+  if (selectedCategoryKey.value === '__all__') return sortByPosition(all)
   if (selectedCategoryKey.value === '__uncategorized__') {
-    return all.filter((s) => !Boolean((s.category || '').trim()))
+    return sortByPosition(all.filter((s) => !Boolean((s.category || '').trim())))
   }
-  return all.filter((s) =>
-    matchesCategoryPrefix((s.category || '').trim(), selectedCategoryKey.value),
+  return sortByPosition(
+    all.filter((s) => matchesCategoryPrefix((s.category || '').trim(), selectedCategoryKey.value)),
   )
 })
+
+/**
+ * 卡片按自己的 position 排。
+ *
+ * store 里的数组顺序是接口返回的「按分类名分组」，拖拽只改了 position 字段，
+ * 不重排数组；这里不排的话，松手后库里顺序变了、屏幕上一动不动。
+ */
+function sortByPosition(list: Subscription[]): Subscription[] {
+  return [...list].sort((a, b) => a.position - b.position || a.feed_id - b.feed_id)
+}
 
 const activeDisplayName = computed<string>(() => {
   if (selectedCategoryKey.value === '__all__') return '全部订阅源'
@@ -464,13 +474,14 @@ function failureLabel(feed: Feed): string {
 
 /** 未分类是个虚拟分组：拖进来就是把源的 category 清空 */
 function onUncategorizedDragOver(event: DragEvent): void {
-  if (!dragging.value || dragging.value.kind !== 'feed') return
+  if (dragging.value?.kind !== 'feed') return
   event.preventDefault()
   if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+  treeDrag.hover({ kind: 'category', path: '', zone: 'inside' })
 }
 
 function onUncategorizedDrop(event: DragEvent): void {
-  if (!dragging.value || dragging.value.kind !== 'feed') return
+  if (dragging.value?.kind !== 'feed') return
   event.preventDefault()
   void treeDrag.drop({ kind: 'category', path: '', zone: 'inside' })
 }
@@ -485,16 +496,16 @@ function onCardDragStart(event: DragEvent, sub: Subscription): void {
 }
 
 function onCardDragOver(event: DragEvent, sub: Subscription): void {
-  if (!dragging.value) return
-  if (dragging.value.kind === 'feed' && dragging.value.feedId === sub.feed_id) return
+  if (dragging.value?.kind !== 'feed') return
+  if (dragging.value.feedId === sub.feed_id) return
   event.preventDefault()
   if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
   treeDrag.hover(cardZoneAt(event, sub))
 }
 
 function onCardDrop(event: DragEvent, sub: Subscription): void {
-  if (!dragging.value) return
-  if (dragging.value.kind === 'feed' && dragging.value.feedId === sub.feed_id) return
+  if (dragging.value?.kind !== 'feed') return
+  if (dragging.value.feedId === sub.feed_id) return
   event.preventDefault()
   void treeDrag.drop(cardZoneAt(event, sub))
 }
@@ -653,6 +664,7 @@ function onBoardDrop(event: DragEvent): void {
                 ? 'bg-[color-mix(in_srgb,var(--primary-color)_12%,transparent)] text-[var(--primary-color)] font-bold shadow-2xs border-[var(--primary-color)]'
                 : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--text-primary)] border-transparent',
               dragging ? 'ring-2 ring-[var(--primary-color)]/40' : '',
+              dragHint?.kind === 'category' && dragHint.path === '' ? 'ring-2 ring-[var(--primary-color)]/60' : '',
             ]"
             data-testid="tree-uncategorized"
             @click="switchTab('mine'); selectCategory('__uncategorized__')"

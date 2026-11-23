@@ -204,6 +204,9 @@ export function buildSubscriptionTree(
     const childrenFeeds = node.children.reduce((sum, c) => sum + c.feedCount, 0)
     node.feedCount = directFeeds + childrenFeeds
 
+    // 源按自己的 position 排。store 里的数组是接口返回的顺序，
+    // 拖拽只改 position 字段不重排数组，不在这里排就跟不上。
+    node.subs.sort((a, b) => a.position - b.position || a.feed_id - b.feed_id)
     node.children.sort(compareNodes)
   }
 
@@ -211,6 +214,8 @@ export function buildSubscriptionTree(
   for (const root of rootNodes) {
     finalizeNode(root)
   }
+
+  uncategorized.sort((a, b) => a.position - b.position || a.feed_id - b.feed_id)
 
   return { tree: rootNodes, uncategorized }
 }
