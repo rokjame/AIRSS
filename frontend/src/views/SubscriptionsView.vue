@@ -19,6 +19,7 @@ import {
   CheckCircleOutlined,
   ReadOutlined,
   FolderOutlined,
+  HolderOutlined,
 } from '@ant-design/icons-vue'
 import {
   Tag as ATag,
@@ -36,10 +37,20 @@ import { api, ApiError, type CatalogItem, type DiscoveredFeed, type Feed, type S
 import { useFeedStore } from '@/stores/feed'
 import { useSessionStore } from '@/stores/session'
 import { buildSubscriptionTree, validateCategoryDepth } from '@/utils/category'
+import { useTreeDrag } from '@/utils/useTreeDrag'
+import type { DropTarget } from '@/utils/dragTree'
 
 const feeds = useFeedStore()
 const session = useSessionStore()
 const router = useRouter()
+
+/**
+ * 左侧分类树与右侧卡片列表共用一份拖拽状态：
+ * 从左边拖到右边（或反过来）都要认得出「正在拖什么」。
+ */
+const treeDrag = useTreeDrag()
+const dragging = treeDrag.source
+const dragHint = treeDrag.hint
 
 async function openReading(sub: Subscription): Promise<void> {
   await feeds.setView({ scope: 'feed', feedId: sub.feed_id, category: '' })
@@ -450,6 +461,72 @@ function failureLabel(feed: Feed): string {
   if (feed.failure_count <= 0) return ''
   return `连续抓取失败 ${feed.failure_count} 次：${feed.last_error || '无响应'}`
 }
+
+/** 未分类是个虚拟分组：拖进来就是把源的 category 清空 */
+function onUncategorizedDragOver(event: DragEvent): void {
+  if (!dragging.value || dragging.value.kind !== 'feed') return
+  event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+}
+
+function onUncategorizedDrop(event: DragEvent): void {
+  if (!dragging.value || dragging.value.kind !== 'feed') return
+  event.preventDefault()
+  void treeDrag.drop({ kind: 'category', path: '', zone: 'inside' })
+}
+
+/** 右侧卡片：源行可拖，也可作为落点（排到它前/后，跟着它的分类走） */
+function onCardDragStart(event: DragEvent, sub: Subscription): void {
+  treeDrag.start({ kind: 'feed', feedId: sub.feed_id })
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', String(sub.feed_id))
+  }
+}
+
+function onCardDragOver(event: DragEvent, sub: Subscription): void {
+  if (!dragging.value) return
+  if (dragging.value.kind === 'feed' && dragging.value.feedId === sub.feed_id) return
+  event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+  treeDrag.hover(cardZoneAt(event, sub))
+}
+
+function onCardDrop(event: DragEvent, sub: Subscription): void {
+  if (!dragging.value) return
+  if (dragging.value.kind === 'feed' && dragging.value.feedId === sub.feed_id) return
+  event.preventDefault()
+  void treeDrag.drop(cardZoneAt(event, sub))
+}
+
+/**
+ * 卡片是两行布局（第一行标题、第二行地址），上下半段更容易误判，
+ * 所以用 30%/70% 分三段对应的两条边——但源只能排前/后，中间段归到最近的一侧。
+ */
+function cardZoneAt(event: DragEvent, sub: Subscription): DropTarget {
+  const element = event.currentTarget as HTMLElement
+  const rect = element.getBoundingClientRect()
+  const ratio = rect.height > 0 ? (event.clientY - rect.top) / rect.height : 0.5
+  return {
+    kind: 'feed',
+    feedId: sub.feed_id,
+    zone: ratio < 0.5 ? 'before' : 'after',
+  }
+}
+
+/** 卡片列表底色区域：拖到空白处表示「放进当前选中的分类」 */
+function onBoardDragOver(event: DragEvent): void {
+  if (!dragging.value) return
+  event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+}
+
+function onBoardDrop(event: DragEvent): void {
+  if (!dragging.value || dragging.value.kind !== 'feed') return
+  if (selectedCategoryKey.value === '__all__' || selectedCategoryKey.value === '__uncategorized__') return
+  event.preventDefault()
+  void treeDrag.drop({ kind: 'category', path: selectedCategoryKey.value, zone: 'inside' })
+}
 </script>
 
 <template>
@@ -554,23 +631,33 @@ function failureLabel(feed: Feed): string {
             :node="node"
             :selected-key="tab === 'mine' ? selectedCategoryKey : ''"
             :expanded-keys="categoryTreeExpanded"
+            :dragging="dragging"
+            :hint="dragHint"
             @select="(k) => { switchTab('mine'); selectCategory(k); }"
             @toggle="toggleCategoryExpand"
             @rename="startRenameCategory"
             @remove="startDeleteCategory"
+            @dragstart="treeDrag.start"
+            @dragend="treeDrag.end"
+            @drop="treeDrag.drop"
+            @hover="treeDrag.hover"
           />
 
-          <!-- 未分类分组 -->
+          <!-- 未分类分组：拖进来表示取消归类 -->
           <button
             v-if="subTree.uncategorized.length > 0"
             type="button"
-            class="w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold spring-transition cursor-pointer text-left select-none border-l-3"
-            :class="
+            class="relative w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-semibold spring-transition cursor-pointer text-left select-none border-l-3"
+            :class="[
               tab === 'mine' && selectedCategoryKey === '__uncategorized__'
                 ? 'bg-[color-mix(in_srgb,var(--primary-color)_12%,transparent)] text-[var(--primary-color)] font-bold shadow-2xs border-[var(--primary-color)]'
-                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--text-primary)] border-transparent'
-            "
+                : 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--text-primary)] border-transparent',
+              dragging ? 'ring-2 ring-[var(--primary-color)]/40' : '',
+            ]"
+            data-testid="tree-uncategorized"
             @click="switchTab('mine'); selectCategory('__uncategorized__')"
+            @dragover="onUncategorizedDragOver"
+            @drop="onUncategorizedDrop"
           >
             <div class="flex items-center gap-2.5 truncate min-w-0">
               <FolderOutlined class="text-sm shrink-0 opacity-70" />
@@ -734,15 +821,40 @@ function failureLabel(feed: Feed): string {
                 <p class="text-[11px]">可通过上方快速添加，或将其他分类下的订阅源编辑移动至此。</p>
               </div>
 
-              <div v-else class="space-y-3">
+              <div v-else class="space-y-3" @dragover="onBoardDragOver" @drop="onBoardDrop">
                 <div
                   v-for="sub in activeSubs"
                   :key="sub.feed_id"
-                  class="rounded-xl p-4 bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-2xs hover:border-[var(--primary-color)]/40 hover:shadow-xs spring-transition duration-200"
+                  class="relative rounded-xl p-4 bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-2xs hover:border-[var(--primary-color)]/40 hover:shadow-xs spring-transition duration-200"
+                  :class="[
+                    dragging?.kind === 'feed' && dragging.feedId === sub.feed_id ? 'opacity-40' : '',
+                    dragHint?.kind === 'feed' && dragHint.feedId === sub.feed_id
+                      ? 'ring-2 ring-[var(--primary-color)]/45'
+                      : '',
+                  ]"
+                  :data-testid="`sub-card-${sub.feed_id}`"
+                  @dragover="onCardDragOver($event, sub)"
+                  @drop.stop="onCardDrop($event, sub)"
                 >
+                  <span
+                    v-if="dragHint?.kind === 'feed' && dragHint.feedId === sub.feed_id"
+                    class="pointer-events-none absolute inset-x-3 h-[2px] rounded-full bg-[var(--primary-color)]"
+                    :class="dragHint.zone === 'after' ? 'bottom-0' : 'top-0'"
+                  />
                   <div class="flex flex-col gap-3 sm:flex-row sm:items-center">
                     <div class="min-w-0 sm:flex-1">
                       <div class="flex items-center gap-2">
+                        <!-- 拖动整张卡片：卡片本身够大，把手反而是多余的一步 -->
+                        <span
+                          draggable="true"
+                          class="shrink-0 cursor-grab text-[var(--text-muted)] hover:text-[var(--primary-color)] active:cursor-grabbing"
+                          title="拖动调整顺序或换分类"
+                          :aria-label="`拖动 ${sub.custom_title || sub.feed.title}`"
+                          @dragstart.stop="onCardDragStart($event, sub)"
+                          @dragend.stop="treeDrag.end"
+                        >
+                          <HolderOutlined class="text-xs" />
+                        </span>
                         <FeedFavicon :image-url="sub.feed.image_url" :title="sub.custom_title || sub.feed.title" :size="16" />
                         <a-tooltip title="点击直接浏览该源文章">
                           <h3

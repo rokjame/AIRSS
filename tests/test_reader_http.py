@@ -712,3 +712,102 @@ async def test_endpoints_require_login(client: httpx.AsyncClient) -> None:
     for path in ["/api/subscriptions", "/api/feeds/catalog", "/api/changes"]:
         response = await client.get(path)
         assert response.status_code == 401, path
+
+# ---------- 拖拽排序：一次提交整份布局 ----------
+
+
+@pytest.mark.asyncio
+async def test_layout_assigns_positions_by_order(client: httpx.AsyncClient) -> None:
+    """提交的顺序就是新顺序，position 由服务端按数组下标生成。"""
+    await register(client, "a@example.com")
+    first = make_feed(client, url="https://a.example/1")
+    second = make_feed(client, url="https://a.example/2")
+    third = make_feed(client, url="https://a.example/3")
+    for feed_id in (first, second, third):
+        await client.post("/api/subscriptions", json={"feed_id": feed_id})
+
+    response = await client.post(
+        "/api/subscriptions/layout",
+        json={
+            "items": [
+                {"feed_id": third, "category": "读书"},
+                {"feed_id": first, "category": "读书"},
+                {"feed_id": second, "category": "读书"},
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["updated"] == 3
+
+    subs = (await client.get("/api/subscriptions")).json()["subscriptions"]
+    assert [(item["feed_id"], item["position"]) for item in subs] == [
+        (third, 0),
+        (first, 1),
+        (second, 2),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_layout_moves_feed_to_another_category(client: httpx.AsyncClient) -> None:
+    await register(client, "a@example.com")
+    keep = make_feed(client, url="https://a.example/keep")
+    move = make_feed(client, url="https://a.example/move")
+    await client.post("/api/subscriptions", json={"feed_id": keep, "category": "技术"})
+    await client.post("/api/subscriptions", json={"feed_id": move, "category": "技术"})
+
+    response = await client.post(
+        "/api/subscriptions/layout",
+        json={
+            "items": [
+                {"feed_id": keep, "category": "技术"},
+                {"feed_id": move, "category": "技术/AI"},
+            ]
+        },
+    )
+    assert response.status_code == 200, response.text
+
+    rows = {
+        item["feed_id"]: item["category"]
+        for item in (await client.get("/api/subscriptions")).json()["subscriptions"]
+    }
+    assert rows == {keep: "技术", move: "技术/AI"}
+
+
+@pytest.mark.asyncio
+async def test_layout_rejects_feed_of_another_user(client: httpx.AsyncClient) -> None:
+    owner_id = await register(client, "b@example.com")
+    theirs = make_feed(
+        client, url="https://b.example/theirs", visibility="private", owner_id=owner_id
+    )
+    await client.post("/api/subscriptions", json={"feed_id": theirs})
+    await logout(client)
+
+    await register(client, "a@example.com")
+    response = await client.post(
+        "/api/subscriptions/layout",
+        json={"items": [{"feed_id": theirs, "category": "读书"}]},
+    )
+    assert response.status_code == 400
+    assert "未订阅" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_layout_rejects_category_beyond_five_levels(client: httpx.AsyncClient) -> None:
+    await register(client, "a@example.com")
+    feed_id = make_feed(client, url="https://a.example/feed")
+    await client.post("/api/subscriptions", json={"feed_id": feed_id})
+
+    response = await client.post(
+        "/api/subscriptions/layout",
+        json={"items": [{"feed_id": feed_id, "category": "一/二/三/四/五/六"}]},
+    )
+    assert response.status_code == 400
+    assert "5 级" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_layout_accepts_empty_items(client: httpx.AsyncClient) -> None:
+    await register(client, "a@example.com")
+    response = await client.post("/api/subscriptions/layout", json={"items": []})
+    assert response.status_code == 200
+    assert response.json()["updated"] == 0

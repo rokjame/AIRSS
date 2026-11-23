@@ -149,6 +149,26 @@ class CategoryChangeResponse(BaseModel):
     affected: int = 0
 
 
+class LayoutItem(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    feed_id: int
+    category: str = Field(default="", max_length=subs_store.MAX_CATEGORY_LENGTH)
+
+
+class LayoutRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    # 一次拖拽受影响的源。「拖进另一个分类」会同时改 category 与 position，
+    # 所以两者必须一起提交，不能拆成两个接口。
+    # 顺序即新顺序：position 由服务端按数组下标算，客户端不用传。
+    items: list[LayoutItem] = Field(default_factory=list, max_length=2000)
+
+
+class LayoutResponse(BaseModel):
+    updated: int = 0
+
+
 class DiscoverRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -461,6 +481,31 @@ async def delete_category(
     if affected == 0:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="分类不存在")
     return CategoryChangeResponse(affected=affected)
+
+
+@router.post("/subscriptions/layout")
+async def apply_layout(
+    request: Request, payload: LayoutRequest, user: CurrentUser
+) -> LayoutResponse:
+    """批量落盘分类与顺序，一次拖拽一个事务。
+
+    拖拽可能同时改归类（拖进别的分类）和顺序，两者分开写会露出中间态；
+    前端只在松手时调一次，拖拽过程全在本地算。
+
+    请求里 items 的先后就是新顺序，position 按数组下标生成——客户端只
+    关心「谁排在谁前面」，让它自己算 position 只会多一个出错的机会。
+    """
+    db, _ = _ctx(request)
+    items = [
+        (item.feed_id, item.category, index) for index, item in enumerate(payload.items)
+    ]
+    try:
+        updated = await subs_store.apply_layout(db, user_id=user.id, items=items)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    return LayoutResponse(updated=updated)
 
 
 @router.get("/feeds/catalog")

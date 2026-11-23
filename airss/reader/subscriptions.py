@@ -20,6 +20,9 @@ log = logging.getLogger(__name__)
 # 分类用 "A/B" 的路径写法表示层级。'' 表示"未分类"。
 MAX_CATEGORY_LENGTH = 200
 
+# 层级上限。前端拖拽时也会拦，但接口不能只依赖前端。
+MAX_CATEGORY_DEPTH = 5
+
 
 @dataclass(frozen=True)
 class Subscription:
@@ -308,6 +311,56 @@ async def delete_category(db: Database, *, user_id: int, path: str) -> int:
     if not old:
         raise ValueError("根分类不能删除")
     return await db.run_write(_delete_category_sync, user_id, old)
+
+
+def _apply_layout_sync(
+    conn: sqlite3.Connection, user_id: int, items: list[tuple[int, str, int]]
+) -> int:
+    """一次写入一批「源 → (分类, 顺序)」。
+
+    拖拽一次可能同时改变归类与顺序（拖到别的分类里就是改归类）。分两次
+    请求写会留下「已换分类但还没排序」的中间态，界面上表现为源跳到列表
+    末尾再弹回来，所以放在同一个事务里。
+
+    只改传进来的行，不动其他人、也不动本人在别处的行——拖拽时前端只送
+    受影响的那些源。
+    """
+    if not items:
+        return 0
+    owned = {
+        int(row["feed_id"])
+        for row in conn.execute(
+            "SELECT feed_id FROM subscriptions WHERE user_id = ?", (user_id,)
+        ).fetchall()
+    }
+    missing = [feed_id for feed_id, _, _ in items if feed_id not in owned]
+    if missing:
+        raise ValueError(f"未订阅的源：{missing[0]}")
+
+    for feed_id, category, position in items:
+        conn.execute(
+            "UPDATE subscriptions SET category = ?, position = ? "
+            "WHERE user_id = ? AND feed_id = ?",
+            (category, position, user_id, feed_id),
+        )
+    return len(items)
+
+
+async def apply_layout(
+    db: Database, *, user_id: int, items: list[tuple[int, str, int]]
+) -> int:
+    """批量设置分类与顺序。item 是 (feed_id, category, position)。
+
+    分类会先规范化、再校验层级：拖拽能产生任意深的路径（拖进一个孙分类的
+    子级），5 级上限必须在这里守住，否则前端显示正常、库里却存了第 6 级。
+    """
+    cleaned: list[tuple[int, str, int]] = []
+    for feed_id, category, position in items:
+        normalized = normalize_category(category)
+        if len(normalized.split("/")) > MAX_CATEGORY_DEPTH:
+            raise ValueError(f"分类层级最多 {MAX_CATEGORY_DEPTH} 级")
+        cleaned.append((feed_id, normalized, max(0, position)))
+    return await db.run_write(_apply_layout_sync, user_id, cleaned)
 
 
 # 分类前缀匹配。用 substr 精确比对"前缀 + 分隔符"，而不是 LIKE：

@@ -328,6 +328,79 @@ async def test_delete_unknown_category_reports_zero(db, clock):
     assert await subs.delete_category(db, user_id=user_id, path="不存在") == 0
 
 
+# ---------- 拖拽排序：一次性提交整份布局 ----------
+
+
+async def test_apply_layout_rewrites_category_and_position(db, clock):
+    user_id = await make_user(db)
+    a = await make_feed(db, clock, "https://example.com/a")
+    b = await make_feed(db, clock, "https://example.com/b")
+    await subscribe(db, user_id=user_id, feed_id=a, category="技术", now=clock.now())
+    await subscribe(db, user_id=user_id, feed_id=b, category="技术", now=clock.now())
+
+    updated = await subs.apply_layout(
+        db,
+        user_id=user_id,
+        items=[(b, "读书", 0), (a, "技术/AI", 1)],
+    )
+
+    assert updated == 2
+    rows = {
+        row["feed_id"]: (row["category"], row["position"])
+        for row in await db.fetch_all(
+            "SELECT feed_id, category, position FROM subscriptions WHERE user_id = ?",
+            (user_id,),
+        )
+    }
+    assert rows[b] == ("读书", 0)
+    assert rows[a] == ("技术/AI", 1)
+
+
+async def test_apply_layout_rejects_unowned_feed(db, clock):
+    user_id = await make_user(db)
+    other_id = await make_user(db, "b@e.com")
+    a = await make_feed(db, clock, "https://example.com/a")
+    b = await make_feed(db, clock, "https://example.com/b")
+    await subscribe(db, user_id=user_id, feed_id=a, now=clock.now())
+    await subscribe(db, user_id=other_id, feed_id=b, now=clock.now())
+
+    with pytest.raises(ValueError):
+        await subs.apply_layout(db, user_id=user_id, items=[(b, "技术", 0)])
+
+    # 整批拒绝：合法的 a 也不能被写进去
+    sub = await subs.get_subscription(db, user_id, a)
+    assert sub is not None and sub.category == ""
+
+
+async def test_apply_layout_rejects_too_deep_category(db, clock):
+    user_id = await make_user(db)
+    a = await make_feed(db, clock, "https://example.com/a")
+    await subscribe(db, user_id=user_id, feed_id=a, now=clock.now())
+
+    with pytest.raises(ValueError):
+        await subs.apply_layout(db, user_id=user_id, items=[(a, "一/二/三/四/五/六", 0)])
+
+
+async def test_apply_layout_is_per_user(db, clock):
+    user_id = await make_user(db)
+    other_id = await make_user(db, "b@e.com")
+    a = await make_feed(db, clock, "https://example.com/a")
+    await subscribe(db, user_id=user_id, feed_id=a, category="技术", now=clock.now())
+    await subscribe(db, user_id=other_id, feed_id=a, category="读书", now=clock.now())
+
+    await subs.apply_layout(db, user_id=user_id, items=[(a, "新闻", 3)])
+
+    mine = await subs.get_subscription(db, user_id, a)
+    theirs = await subs.get_subscription(db, other_id, a)
+    assert mine is not None and mine.category == "新闻"
+    assert theirs is not None and theirs.category == "读书"
+
+
+async def test_apply_layout_accepts_empty_list(db, clock):
+    user_id = await make_user(db)
+    assert await subs.apply_layout(db, user_id=user_id, items=[]) == 0
+
+
 # ---------- 打开方式 ----------
 
 

@@ -710,6 +710,14 @@ export const api = {
     http.post<{ affected: number }>('/api/subscriptions/categories/rename', { path, name }),
   deleteCategory: (path: string) =>
     http.post<{ affected: number }>('/api/subscriptions/categories/delete', { path }),
+  /**
+   * 一次拖拽的落盘。items 的顺序就是新顺序，下标即 position。
+   *
+   * 拖动可能同时改归类与顺序，必须一次提交：拆成两次写会露出
+   * 「已换分类但还没排序」的中间态。
+   */
+  applyLayout: (items: { feed_id: number; category: string }[]) =>
+    http.post<{ updated: number }>('/api/subscriptions/layout', { items }),
   catalog: (q = '') => http.get<CatalogItem[]>(`/api/feeds/catalog?q=${encodeURIComponent(q)}`),
   setFeedVisibility: (feedId: number, changes: { listed?: boolean; public?: boolean }) =>
     http.patch<Feed>(`/api/feeds/${feedId}`, changes),

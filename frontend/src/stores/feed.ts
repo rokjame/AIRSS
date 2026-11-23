@@ -513,6 +513,28 @@ export const useFeedStore = defineStore('feed', () => {
   }
 
   /**
+   * 拖拽排序落盘。
+   *
+   * 先按新布局改本地，避免松手后还要等一圈接口才看到位置变化；失败就
+   * 重新拉一遍再抛出，由调用方决定怎么提示。`items` 的顺序就是新顺序，
+   * 下标即 position。
+   */
+  async function applyLayout(items: { feed_id: number; category: string }[]): Promise<void> {
+    const byId = new Map(items.map((item, index) => [item.feed_id, { item, index }]))
+    subscriptions.value = subscriptions.value.map((sub) => {
+      const next = byId.get(sub.feed_id)
+      if (!next) return sub
+      return { ...sub, category: next.item.category, position: next.index }
+    })
+    try {
+      await api.applyLayout(items)
+    } catch (err) {
+      await loadSubscriptions()
+      throw err
+    }
+  }
+
+  /**
    * 轮询变更序号。页面不可见时完全不发请求——后台标签页每 5 秒
    * 吵一次服务器没有意义，手机上也费电。
    */
@@ -608,6 +630,7 @@ export const useFeedStore = defineStore('feed', () => {
     markAllRead,
     subscribe,
     unsubscribe,
+    applyLayout,
     startPolling,
     stopPolling,
     poll,

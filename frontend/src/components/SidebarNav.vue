@@ -31,6 +31,7 @@ import CategoryTreeItem from '@/components/CategoryTreeItem.vue'
 import FeedFavicon from '@/components/FeedFavicon.vue'
 import NotificationCenter from '@/components/NotificationCenter.vue'
 import { buildSubscriptionTree } from '@/utils/category'
+import { useTreeDrag } from '@/utils/useTreeDrag'
 
 const props = defineProps<{ collapsed?: boolean }>()
 const emit = defineEmits<{ navigate: [] }>()
@@ -40,6 +41,11 @@ const router = useRouter()
 const feeds = useFeedStore()
 const session = useSessionStore()
 const ui = useUiStore()
+
+/** 侧栏这棵树的拖拽状态；订阅页与管理页各有一份，互不干扰 */
+const treeDrag = useTreeDrag()
+const dragging = treeDrag.source
+const dragHint = treeDrag.hint
 
 const userMenuOpen = ref(false)
 const expanded = ref<Set<string>>(new Set())
@@ -131,6 +137,19 @@ async function navigateTo(path: string): Promise<void> {
   userMenuOpen.value = false
   emit('navigate')
   await router.push(path)
+}
+
+/** 侧栏里没有「未分类」容器，把源拖到某个未分类源上就是留在未分类 */
+function onUncategorizedDragOver(event: DragEvent): void {
+  if (dragging.value?.kind !== 'feed') return
+  event.preventDefault()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+}
+
+function onUncategorizedDrop(event: DragEvent): void {
+  if (dragging.value?.kind !== 'feed') return
+  event.preventDefault()
+  void treeDrag.drop({ kind: 'category', path: '', zone: 'inside' })
 }
 
 async function handleLogout() {
@@ -261,9 +280,15 @@ onMounted(async () => {
           :expanded="expanded"
           :active-category="feeds.scope === 'category' ? feeds.category : ''"
           :active-feed-id="feeds.scope === 'feed' ? feeds.feedId : null"
+          :dragging="dragging"
+          :hint="dragHint"
           @toggle="toggleGroup"
           @pick-category="pickCategory"
           @pick-feed="pickFeed"
+          @dragstart="treeDrag.start"
+          @dragend="treeDrag.end"
+          @hover="treeDrag.hover"
+          @drop="treeDrag.drop"
         />
 
         <!-- 未分类订阅 -->
@@ -278,7 +303,10 @@ onMounted(async () => {
                 ? 'bg-[var(--primary-color)]/10 text-[var(--primary-color)] font-medium'
                 : 'text-[var(--text-muted)] hover:bg-[var(--bg-surface-sunken)] hover:text-[var(--text-primary)]'
             "
+            :data-testid="`sidebar-uncategorized-feed-${sub.feed_id}`"
             @click="pickFeed(sub.feed_id)"
+            @dragover="onUncategorizedDragOver"
+            @drop.stop="onUncategorizedDrop"
           >
             <div class="flex items-center gap-1.5 min-w-0 flex-1 mr-1">
               <FeedFavicon :image-url="sub.feed?.image_url" :title="sub.custom_title || sub.feed?.title" :size="14" />
