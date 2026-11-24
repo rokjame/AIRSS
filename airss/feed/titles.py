@@ -30,6 +30,41 @@ _DECORATION = re.compile(
 # 话题标签。Telegram 频道常把一串标签当标题，如「#News #Economics」。
 _HASHTAG = re.compile(r"#[^\s#]{1,40}")
 
+# 附件名当标题：`📄 风口研报20261124-5.png - 3.3 MB`。Telegram 的「文件」帖在
+# RSS 里没有正文标题，RSSHub 就把文件名拼上体积塞进 title。这种标题没有任何
+# 信息量，列表里十几条长得一模一样，得从摘要里重新推。
+_ATTACHMENT_TITLE = re.compile(
+    r"^\s*\S{1,120}\.(?:png|jpe?g|gif|webp|avif|pdf|zip|rar|7z|mp4|mp3|m4a|wav|"
+    r"docx?|xlsx?|pptx?|txt|csv)\s*(?:[-–—]\s*)?[\d.]+\s*[KMGT]?B\s*$",
+    re.I,
+)
+
+# 摘要开头同样带着文件名与体积（`风口研报20261124-5.png3.3 MB【风口研报·公司】…`），
+# 推标题前先削掉，否则推出来的「标题」还是文件名。
+_ATTACHMENT_LEAD = re.compile(
+    r"^\s*\S{1,120}\.(?:png|jpe?g|gif|webp|avif|pdf|zip|rar|7z|mp4|mp3|m4a|wav|"
+    r"docx?|xlsx?|pptx?|txt|csv)\s*(?:[-–—]\s*)?[\d.]+\s*[KMGT]?B\s*",
+    re.I,
+)
+
+# 附件帖的标题就是文件名加体积，如「📄 风口研报20261124-5.png - 3.3 MB」。这种标题
+# 什么信息都没说，真正的内容说明在摘要第一段里。
+_ATTACHMENT_TITLE = re.compile(
+    r"^[\s\U0001F000-\U0001FAFF]*"  # 前导表情
+    r"[^\s。；]{1,120}\.(?:png|jpe?g|gif|webp|avif|pdf|zip|rar|"
+    r"mp4|mkv|mp3|m4a|ogg|docx?|xlsx?|pptx?|txt|csv)"
+    r"\s*(?:[-–—·]\s*)?[\d.,]+\s*[KMGT]?B\s*$",
+    re.I,
+)
+
+# 摘要开头重复的那段文件名与体积，推导标题时先切掉。
+_ATTACHMENT_LEAD = re.compile(
+    r"^\s*[^\s。；]{1,120}\.(?:png|jpe?g|gif|webp|avif|pdf|zip|rar|"
+    r"mp4|mkv|mp3|m4a|ogg|docx?|xlsx?|pptx?|txt|csv)"
+    r"\s*(?:[-–—·]\s*)?[\d.,]+\s*[KMGT]?B\s*(?:[·•|]\s*[^【\s][^【]{0,20})?",
+    re.I,
+)
+
 _SPACES = re.compile(r"[ \t\u00a0\u3000]+")
 
 # 推导出的标题上限。比正常标题短一些：它只是让列表一行能放下。
@@ -82,6 +117,8 @@ def has_meaningful_text(title: str) -> bool:
     """标题除了表情与话题标签之外，是否还有实际文字。"""
     if not title:
         return False
+    if _ATTACHMENT_TITLE.match(title.strip()):
+        return False
     text = _HASHTAG.sub("", _DECORATION.sub("", title))
     return bool(_SPACES.sub("", text).strip(_EDGE_PUNCTUATION))
 
@@ -90,7 +127,7 @@ def derive_title(text: str, *, limit: int = DERIVED_TITLE_MAX_CHARS) -> str:
     """从摘要里取一句能当标题的话。取不到就返回空串。"""
     if not text:
         return ""
-    cleaned = _DECORATION.sub(" ", _HASHTAG.sub(" ", text))
+    cleaned = _DECORATION.sub(" ", _HASHTAG.sub(" ", _ATTACHMENT_LEAD.sub("", text)))
     cleaned = _SPACES.sub(" ", cleaned)
     for raw_line in cleaned.splitlines():
         line = raw_line.strip(_EDGE_PUNCTUATION)
