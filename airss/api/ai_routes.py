@@ -70,6 +70,20 @@ class TestResponse(BaseModel):
     message: str = ""
 
 
+class ModelsPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    provider: str = ""
+    base_url: str = ""
+    api_key: str = ""
+
+
+class ModelsResponse(BaseModel):
+    ok: bool
+    models: list[str] = []
+    message: str = ""
+
+
 class UsageFeature(BaseModel):
     feature: str
     calls: int
@@ -192,6 +206,49 @@ async def test_config(request: Request, admin: AdminUser) -> TestResponse:
         now=clock.now(),
     )
     return TestResponse(ok=True, model=model, message="连接正常")
+
+
+@router.post("/models")
+async def list_models(
+    request: Request, payload: ModelsPayload, admin: AdminUser
+) -> ModelsResponse:
+    """拉上游模型清单，给设置页的模型下拉用。
+
+    允许传未保存的表单值：管理员改完地址想先看一眼有哪些模型，
+    这时还没点保存，库里仍是旧配置。三项都为空才回落到已存配置。
+    """
+    db, _, box = _ctx(request)
+    cfg = await ai_config.load(db, box)
+
+    provider = payload.provider.strip() or cfg.provider
+    if provider not in ai_config.PROVIDERS:
+        provider = cfg.provider
+    base_url = payload.base_url.strip() or cfg.base_url
+    # 空密钥沿用库里的；传掩码说明前端没改，同样用库里的真钥
+    api_key = payload.api_key.strip()
+    if not api_key or "*" in api_key:
+        api_key = cfg.api_key
+
+    if not base_url:
+        return ModelsResponse(ok=False, message="请先填写 API 接口服务地址")
+
+    probe = ai_config.build_provider(
+        ai_config.AiConfig(
+            provider=provider,
+            base_url=base_url,
+            api_key=api_key,
+            models=cfg.models,
+        )
+    )
+    try:
+        models = await probe.list_models()  # type: ignore[attr-defined]
+    except ProviderError as exc:
+        return ModelsResponse(ok=False, message=str(exc))
+    except Exception as exc:  # noqa: BLE001 - 上游任何异常都变成可读结果
+        log.warning("获取模型清单异常", exc_info=True)
+        return ModelsResponse(ok=False, message=f"获取失败：{exc}")
+
+    return ModelsResponse(ok=True, models=models)
 
 
 @router.get("/usage")

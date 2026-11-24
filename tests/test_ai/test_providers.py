@@ -9,7 +9,7 @@ import pytest
 
 from airss.ai.anthropic import AnthropicProvider
 from airss.ai.openai_compatible import OpenAICompatibleProvider
-from airss.ai.types import Message, ProviderError
+from airss.ai.types import Message, ProviderError, parse_model_names
 from tests.fake_upstream import (
     FakeUpstream,
     anthropic_completion,
@@ -213,3 +213,59 @@ async def test_check_leaves_room_for_reasoning_tokens() -> None:
     await provider.check()
     body = json.loads(upstream.requests[0].content)
     assert body["max_tokens"] >= 256
+
+
+@pytest.mark.asyncio
+async def test_openai_lists_models_from_data_array() -> None:
+    """设置页要下拉选模型，适配层得先把上游清单抠出来。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/models")
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [
+                    {"id": "gpt-4o-mini", "object": "model"},
+                    {"id": "o3-mini", "object": "model"},
+                    {"id": "gpt-4o-mini", "object": "model"},
+                ],
+            },
+        )
+
+    provider, upstream = openai_provider(handler)
+    names = await provider.list_models()
+    assert names == ["gpt-4o-mini", "o3-mini"]
+    assert upstream.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_list_models_explains_missing_endpoint() -> None:
+    """很多自建反代没有 /models，这时要说清是地址的问题，不是密钥。"""
+    provider, _ = openai_provider(lambda r: error_response(404, "not found"))
+    with pytest.raises(ProviderError, match="没有提供模型清单接口"):
+        await provider.list_models()
+
+
+@pytest.mark.asyncio
+async def test_anthropic_lists_models() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/models")
+        return httpx.Response(
+            200, json={"data": [{"id": "claude-3-5-sonnet", "type": "model"}]}
+        )
+
+    provider, _ = anthropic_provider(handler)
+    assert await provider.list_models() == ["claude-3-5-sonnet"]
+
+
+def test_parse_model_names_accepts_other_shapes() -> None:
+    """Ollama 给 models 数组，个别网关给裸字符串，都要认。"""
+    assert parse_model_names({"models": ["qwen2", "llama3"]}) == ["qwen2", "llama3"]
+    assert parse_model_names({"data": ["a", {"name": "b"}, {"model": "c"}]}) == [
+        "a",
+        "b",
+        "c",
+    ]
+    assert parse_model_names({"data": []}) == []
+    assert parse_model_names("nope") == []

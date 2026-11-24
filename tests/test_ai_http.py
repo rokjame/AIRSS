@@ -14,7 +14,7 @@ from airss.ai.openai_compatible import OpenAICompatibleProvider
 from airss.auth.tokens import COOKIE_NAME
 from airss.config import Config
 from airss.main import create_app
-from tests.fake_upstream import FakeUpstream, openai_completion
+from tests.fake_upstream import FakeUpstream, error_response, openai_completion
 
 STRONG = "a-long-enough-password"
 
@@ -270,3 +270,96 @@ async def test_test_endpoint_hits_upstream(
     # 测试请求本身也计入用量
     usage = (await client.get("/api/admin/ai/usage")).json()
     assert any(item["feature"] == "test" for item in usage["features"])
+
+
+@pytest.mark.asyncio
+async def test_models_endpoint_returns_upstream_list(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """设置页要下拉选模型，这个接口把上游清单原样递回去。"""
+    await login_admin(client)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"data": [{"id": "gpt-4o-mini"}, {"id": "o3-mini"}]},
+        )
+
+    upstream = FakeUpstream(handler)
+
+    def fake_build(cfg, *, feature="", client=None):  # type: ignore[no-untyped-def]
+        return OpenAICompatibleProvider(
+            base_url=cfg.base_url,
+            api_key=cfg.api_key,
+            model=cfg.models.default,
+            client=upstream.client,
+        )
+
+    monkeypatch.setattr(ai_config, "build_provider", fake_build)
+
+    # 允许用还没保存的表单值：管理员改完地址会先看一眼再存
+    response = await client.post(
+        "/api/admin/ai/models",
+        json={"base_url": "https://api.example.com/v1", "api_key": "sk-x"},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    assert body["models"] == ["gpt-4o-mini", "o3-mini"]
+    assert upstream.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_models_endpoint_requires_base_url(client: httpx.AsyncClient) -> None:
+    """没填地址时说清缺什么，不要抛 500。"""
+    await login_admin(client)
+    response = await client.post("/api/admin/ai/models", json={})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is False
+    assert "地址" in body["message"]
+
+
+@pytest.mark.asyncio
+async def test_models_endpoint_reports_upstream_failure(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """上游没有 /models 时要给可读提示，前端好直接显示。"""
+    await login_admin(client)
+    await client.put(
+        "/api/admin/ai/config",
+        json={
+            "base_url": "https://api.example.com/v1",
+            "api_key": "sk-x",
+            "models": {"default": "gpt-4o-mini"},
+        },
+    )
+
+    upstream = FakeUpstream(lambda r: error_response(404, "not found"))
+
+    def fake_build(cfg, *, feature="", client=None):  # type: ignore[no-untyped-def]
+        return OpenAICompatibleProvider(
+            base_url=cfg.base_url,
+            api_key=cfg.api_key,
+            model=cfg.models.default,
+            client=upstream.client,
+        )
+
+    monkeypatch.setattr(ai_config, "build_provider", fake_build)
+
+    response = await client.post("/api/admin/ai/models", json={})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is False
+    assert "模型清单" in body["message"]
+
+
+@pytest.mark.asyncio
+async def test_models_endpoint_requires_admin(client: httpx.AsyncClient) -> None:
+    await login_member(client, second=False)
+    await client.post("/api/auth/logout")
+    await client.post(
+        "/api/auth/register", json={"email": "second@example.com", "password": STRONG}
+    )
+    response = await client.post("/api/admin/ai/models", json={})
+    assert response.status_code == 403

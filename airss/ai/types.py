@@ -95,6 +95,37 @@ class Provider(Protocol):
 
     async def embed(self, texts: list[str]) -> list[list[float]]: ...
 
+    async def list_models(self) -> list[str]: ...
+
+
+def parse_model_names(data: object) -> list[str]:
+    """从各家 `/models` 响应里抠出模型标识。
+
+    OpenAI 与多数网关给 `{"data": [{"id": ...}]}`，Ollama 风格给
+    `{"models": [...]}`，个别网关的元素是裸字符串。保持顺序去重，
+    让下拉里的排列与上游一致——管理员找人名时靠的是记忆中的顺序。
+    """
+    if not isinstance(data, dict):
+        return []
+    raw = data.get("data")
+    if not isinstance(raw, list):
+        raw = data.get("models")
+    if not isinstance(raw, list):
+        return []
+
+    names: list[str] = []
+    for item in raw:
+        if isinstance(item, str):
+            name = item
+        elif isinstance(item, dict):
+            name = str(item.get("id") or item.get("name") or item.get("model") or "")
+        else:
+            continue
+        name = name.strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
 
 def estimate_tokens(text: str) -> int:
     """粗估 token 数。
@@ -128,4 +159,5 @@ __all__ = [
     "Role",
     "Usage",
     "estimate_tokens",
+    "parse_model_names",
 ]

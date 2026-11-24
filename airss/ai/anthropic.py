@@ -20,13 +20,24 @@ from collections.abc import AsyncIterator
 
 import httpx
 
-from airss.ai.types import Chunk, Completion, Message, ProviderError, Usage
+from airss.ai.types import (
+    Chunk,
+    Completion,
+    Message,
+    ProviderError,
+    Usage,
+    parse_model_names,
+)
 
 log = logging.getLogger(__name__)
 
 MESSAGES_PATH = "/v1/messages"
+# Anthropic 也提供了模型清单，但只在不带版本前缀的根路径上
+MODELS_PATH = "/v1/models"
 ANTHROPIC_VERSION = "2023-06-01"
 DEFAULT_MAX_TOKENS = 4096
+# 连通性测试的预算。新版 Claude 会先产出思考片段，5 个 token 留不下正文。
+CHECK_MAX_TOKENS = 512
 TIMEOUT = 120.0
 
 
@@ -193,10 +204,38 @@ class AnthropicProvider:
         raise ProviderError("Anthropic 不提供向量接口，语义检索需要另配 OpenAI 兼容服务")
 
     async def check(self) -> str:
+        # 预算给足：新版 Claude 也会先产出思考片段，5 个 token 可能一个
+        # 字符都留不下来，测试会误报成"模型不可用"。
         result = await self.complete(
-            [Message(role="user", content="说\"ok\"")], max_tokens=5
+            [Message(role="user", content="说\"ok\"")], max_tokens=CHECK_MAX_TOKENS
         )
         return result.model
+
+    async def list_models(self) -> list[str]:
+        client, owned = await self._client_or_new()
+        try:
+            response = await client.get(f"{self.base_url}{MODELS_PATH}", headers=self._headers())
+            if response.status_code == 404:
+                raise ProviderError("该服务地址没有提供模型清单接口，请手工填写模型名称")
+            if response.status_code >= 400:
+                raise ProviderError(
+                    _error_message(response.status_code, response.content)
+                )
+            data = response.json()
+        except httpx.TimeoutException:
+            raise ProviderError("AI 服务响应超时") from None
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"无法连接 AI 服务：{exc}") from None
+        except ValueError:
+            raise ProviderError("AI 服务返回的不是 JSON") from None
+        finally:
+            if owned:
+                await client.aclose()
+
+        names = parse_model_names(data)
+        if not names:
+            raise ProviderError("服务地址返回的模型清单是空的")
+        return names
 
 
 def _text_of(data: dict[str, object]) -> str:

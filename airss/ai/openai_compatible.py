@@ -15,12 +15,20 @@ from collections.abc import AsyncIterator
 
 import httpx
 
-from airss.ai.types import Chunk, Completion, Message, ProviderError, Usage
+from airss.ai.types import (
+    Chunk,
+    Completion,
+    Message,
+    ProviderError,
+    Usage,
+    parse_model_names,
+)
 
 log = logging.getLogger(__name__)
 
 COMPLETIONS_PATH = "/chat/completions"
 EMBEDDINGS_PATH = "/embeddings"
+MODELS_PATH = "/models"
 TIMEOUT = 120.0
 # 连通性测试的预算。推理模型的思考过程也计入 max_tokens，给小了必然空返回。
 CHECK_MAX_TOKENS = 512
@@ -222,6 +230,34 @@ class OpenAICompatibleProvider:
         if not result.text:
             raise ProviderError("AI 服务没有返回任何内容，请检查模型名称是否可用")
         return result.model
+
+    async def list_models(self) -> list[str]:
+        """拉网关的模型清单，给设置页做下拉。
+
+        不少网关（尤其自建反代）没实现 `/models`，所以 404 单独说清楚，
+        否则管理员会以为是密钥问题。
+        """
+        client, owned = await self._client_or_new()
+        try:
+            response = await client.get(
+                f"{self.base_url}{MODELS_PATH}", headers=self._headers()
+            )
+            if response.status_code == 404:
+                raise ProviderError("该服务地址没有提供模型清单接口，请手工填写模型名称")
+            _raise_for_status(response)
+            data = _as_dict(response)
+        except httpx.TimeoutException:
+            raise ProviderError("AI 服务响应超时") from None
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"无法连接 AI 服务：{exc}") from None
+        finally:
+            if owned:
+                await client.aclose()
+
+        names = parse_model_names(data)
+        if not names:
+            raise ProviderError("服务地址返回的模型清单是空的")
+        return names
 
 
 def _delta_text(event: dict[str, object]) -> str:

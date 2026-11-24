@@ -18,6 +18,7 @@ import {
   Input as AInput,
   InputNumber as AInputNumber,
   InputPassword as AInputPassword,
+  AutoComplete as AAutoComplete,
   Button as AButton,
   Upload as AUpload,
   Table as ATable,
@@ -51,6 +52,7 @@ import {
   PictureOutlined,
   DatabaseOutlined,
   ControlOutlined,
+  DownOutlined,
 } from '@ant-design/icons-vue'
 
 import PageHeader from '@/components/PageHeader.vue'
@@ -409,6 +411,20 @@ const providerOptions = [
 const newApiKey = ref('')
 const clearApiKeyFlag = ref(false)
 
+// 上游模型清单只用于候选提示，拿不到时输入框仍可手填
+const modelOptions = ref<string[]>([])
+const modelsLoading = ref(false)
+const modelSelectOptions = computed(() =>
+  modelOptions.value.map((name) => ({ value: name, label: name })),
+)
+
+/** AutoComplete 默认按大小写敏感比较，模型名普遍带大写与斜杠，这里放宽。 */
+function filterModelOption(input: string, option: { value?: unknown }): boolean {
+  return String(option.value ?? '')
+    .toLowerCase()
+    .includes(input.trim().toLowerCase())
+}
+
 interface AiPreset {
   name: string
   provider: string
@@ -485,11 +501,27 @@ async function loadAiConfig() {
     aiForm.value = config
     newApiKey.value = ''
     clearApiKeyFlag.value = false
+    // 打开页面就把模型清单备好，用户点输入框即可下拉，不必先点按钮
+    if (config.base_url.trim()) void loadModelOptions()
   } catch (err) {
     const msg = err instanceof ApiError ? err.message : '加载 AI 配置失败'
     message.error(msg)
   } finally {
     aiLoading.value = false
+  }
+}
+
+/** 静默拉模型清单，给下拉备料。失败只是没有候选，不弹错误。 */
+async function loadModelOptions() {
+  try {
+    const res = await api.aiModels({
+      provider: aiForm.value.provider,
+      base_url: aiForm.value.base_url,
+      api_key: newApiKey.value.trim() || aiForm.value.api_key,
+    })
+    if (res.ok) modelOptions.value = res.models || []
+  } catch {
+    // 候选清单拿不到不影响手填，这里刻意不提示
   }
 }
 
@@ -547,6 +579,33 @@ async function handleTestAiConnection() {
     message.error(msg)
   } finally {
     aiTesting.value = false
+  }
+}
+
+/** 手动拉上游模型清单。允许用未保存的表单值，先看一眼再决定存什么。 */
+async function handleFetchModels() {
+  modelsLoading.value = true
+  try {
+    const res = await api.aiModels({
+      provider: aiForm.value.provider,
+      base_url: aiForm.value.base_url,
+      api_key: newApiKey.value.trim() || aiForm.value.api_key,
+    })
+    if (!res.ok) {
+      message.warning(res.message || '未能获取模型清单')
+      return
+    }
+    modelOptions.value = res.models || []
+    message.success(`已获取 ${modelOptions.value.length} 个可用模型`)
+    // 当前填的模型不在清单里时要提醒：多半是名字拼错或被网关下线了
+    const current = aiForm.value.models.default.trim()
+    if (current && !modelOptions.value.includes(current)) {
+      message.info(`当前默认模型「${current}」不在该服务的清单里，请确认名称`)
+    }
+  } catch (err) {
+    message.error(err instanceof ApiError ? err.message : '获取模型清单失败')
+  } finally {
+    modelsLoading.value = false
   }
 }
 
@@ -1782,6 +1841,14 @@ onMounted(() => {
                       class="flex-1"
                     />
                     <button
+                      type="button"
+                      class="h-8.5 px-3 rounded-xl bg-[var(--primary-color)] text-white text-xs font-bold hover:opacity-90 active:scale-95 disabled:opacity-40 spring-transition cursor-pointer shrink-0 shadow-2xs"
+                      :disabled="aiSaving"
+                      @click="handleSaveAiConfig"
+                    >
+                      {{ aiSaving ? '保存中…' : '保存密钥' }}
+                    </button>
+                    <button
                       v-if="aiForm.api_key_set"
                       type="button"
                       class="h-8.5 px-3 rounded-xl border border-rose-500/20 bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs font-semibold hover:bg-rose-500/20 active:scale-95 spring-transition cursor-pointer shrink-0"
@@ -1847,12 +1914,42 @@ onMounted(() => {
                   </div>
                 </div>
 
+                <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <p class="text-[11px] text-[var(--text-muted)]">
+                    <template v-if="modelOptions.length">
+                      已从服务商读取 {{ modelOptions.length }} 个模型，输入框可直接下拉选择
+                    </template>
+                    <template v-else>
+                      点右侧按钮从服务商读取模型清单，之后就能下拉选择而不是手打名称
+                    </template>
+                  </p>
+                  <button
+                    type="button"
+                    class="flex items-center gap-1.5 h-7.5 px-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-sunken)] hover:bg-[var(--bg-surface-raised)] text-[11px] font-semibold text-[var(--text-secondary)] hover:text-[var(--primary-color)] hover:border-[var(--primary-color)]/30 active:scale-95 disabled:opacity-40 spring-transition cursor-pointer shadow-2xs shrink-0"
+                    :disabled="modelsLoading"
+                    @click="handleFetchModels"
+                  >
+                    <ReloadOutlined :spin="modelsLoading" />
+                    <span>获取模型列表</span>
+                  </button>
+                </div>
+
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
                   <div class="space-y-1">
                     <label class="block text-xs font-semibold text-[var(--text-secondary)]">
                       默认主模型 (Default Model) <span class="text-rose-500">*</span>
                     </label>
-                    <a-input v-model:value="aiForm.models.default" placeholder="例如：gpt-4o-mini 或 deepseek-chat" size="middle" />
+                    <div class="relative model-picker">
+                      <a-auto-complete
+                        v-model:value="aiForm.models.default"
+                        :options="modelSelectOptions"
+                        :filter-option="filterModelOption"
+                        placeholder="例如：gpt-4o-mini 或 deepseek-chat"
+                        size="middle"
+                        class="w-full"
+                      />
+                      <DownOutlined class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[10px] text-[var(--text-muted)]" />
+                    </div>
                     <div class="text-[10px] text-[var(--text-muted)]">核心调度基准，其他任务未指定时自动回落</div>
                   </div>
 
@@ -1860,7 +1957,17 @@ onMounted(() => {
                     <label class="block text-xs font-semibold text-[var(--text-secondary)]">
                       文章深度摘要模型 (Summary)
                     </label>
-                    <a-input v-model:value="aiForm.models.summary" placeholder="留空回落至默认主模型" size="middle" />
+                    <div class="relative model-picker">
+                      <a-auto-complete
+                        v-model:value="aiForm.models.summary"
+                        :options="modelSelectOptions"
+                        :filter-option="filterModelOption"
+                        placeholder="留空回落至默认主模型"
+                        size="middle"
+                        class="w-full"
+                      />
+                      <DownOutlined class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[10px] text-[var(--text-muted)]" />
+                    </div>
                     <div class="text-[10px] text-[var(--text-muted)]">用于批量研报与单篇深度总结提炼</div>
                   </div>
 
@@ -1868,7 +1975,17 @@ onMounted(() => {
                     <label class="block text-xs font-semibold text-[var(--text-secondary)]">
                       AI 伴读与问答模型 (Chat)
                     </label>
-                    <a-input v-model:value="aiForm.models.chat" placeholder="留空回落至默认主模型" size="middle" />
+                    <div class="relative model-picker">
+                      <a-auto-complete
+                        v-model:value="aiForm.models.chat"
+                        :options="modelSelectOptions"
+                        :filter-option="filterModelOption"
+                        placeholder="留空回落至默认主模型"
+                        size="middle"
+                        class="w-full"
+                      />
+                      <DownOutlined class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[10px] text-[var(--text-muted)]" />
+                    </div>
                     <div class="text-[10px] text-[var(--text-muted)]">用于伴读助手即时流式多轮追问</div>
                   </div>
 
@@ -1876,7 +1993,17 @@ onMounted(() => {
                     <label class="block text-xs font-semibold text-[var(--text-secondary)]">
                       向量嵌入模型 (Embedding，用于语义检索)
                     </label>
-                    <a-input v-model:value="aiForm.models.embedding" placeholder="例如：text-embedding-3-small 或 bge-m3" size="middle" />
+                    <div class="relative model-picker">
+                      <a-auto-complete
+                        v-model:value="aiForm.models.embedding"
+                        :options="modelSelectOptions"
+                        :filter-option="filterModelOption"
+                        placeholder="例如：text-embedding-3-small 或 bge-m3"
+                        size="middle"
+                        class="w-full"
+                      />
+                      <DownOutlined class="pointer-events-none absolute right-3 top-1/2 -translate-y-1/2 text-[10px] text-[var(--text-muted)]" />
+                    </div>
                     <div class="text-[10px] text-[var(--text-muted)]">用于知识库文档向量切片与语义检索</div>
                   </div>
                 </div>
@@ -2513,5 +2640,10 @@ onMounted(() => {
   color: var(--primary-color) !important;
   font-weight: 600;
   box-shadow: var(--shadow-sm);
+}
+/* 模型名普遍很长（厂商/模型:tag），右侧要给箭头留位置。
+   antd 的搜索框是绝对定位靠 inset-inline-end 撑宽的，改 input 的 padding 无效。 */
+.model-picker :deep(.ant-select-selection-search) {
+  inset-inline-end: 30px;
 }
 </style>

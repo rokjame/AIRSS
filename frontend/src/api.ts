@@ -334,6 +334,18 @@ export interface AiTestResponse {
   message?: string
 }
 
+export interface AiModelsRequest {
+  provider?: string
+  base_url?: string
+  api_key?: string
+}
+
+export interface AiModelsResponse {
+  ok: boolean
+  models: string[]
+  message?: string
+}
+
 export interface ReindexResponse {
   embedded: number
   failed: number
@@ -807,6 +819,8 @@ export const api = {
   updateAiAdminConfig: (payload: AiAdminConfigUpdate) =>
     http.put<AiAdminConfig>('/api/admin/ai/config', payload),
   testAiAdminConfig: () => http.post<AiTestResponse>('/api/admin/ai/test', {}),
+  aiModels: (payload: AiModelsRequest = {}) =>
+    http.post<AiModelsResponse>('/api/admin/ai/models', payload),
   clearAiCache: (feature = '') =>
     http.delete<void>(`/api/admin/ai/cache${feature ? `?feature=${encodeURIComponent(feature)}` : ''}`),
   reindexEmbeddings: (batch = 200) =>
