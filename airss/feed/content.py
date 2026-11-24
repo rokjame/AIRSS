@@ -393,7 +393,14 @@ def _telegram_figure(src: str, *, post: str | None, caption: str = "") -> str:
 
 
 def _telegram_document_html(node: LexborNode, *, post: str | None) -> str:
-    """文件/语音卡片：只有标题和副标题，真正的文件地址同样会过期。"""
+    """文件/语音卡片：只有标题和副标题，真正的文件地址同样会过期。
+
+    Telegram 以「文件」形式发的图片在网页端拿不到任何预览地址：embed 页里
+    没有 document_thumb，RSS 描述里没有 `<img>`，og:image 是频道头像。库里
+    这类帖子有上百篇，如果只留一行「文件：xxx.jpg」，读者看到的就是一个
+    没有配图、只有文件名的段落，很像图片加载失败。所以明确写清「网页端
+    不提供预览」，并把去原帖的入口留在同一个句子里。
+    """
     title_node = node.css_first(".tgme_widget_message_document_title")
     extra_node = node.css_first(".tgme_widget_message_document_extra")
     title = _normalized_text(title_node) if title_node is not None else ""
@@ -407,7 +414,11 @@ def _telegram_document_html(node: LexborNode, *, post: str | None) -> str:
     if post:
         name = f'<a href="{html_lib.escape(post, quote=True)}">{name}</a>'
     tail = f"（{html_lib.escape(extra)}）" if extra else ""
-    return f"<p>{label}：{name}{tail}</p>"
+    hint = "网页端不提供预览，点文件名可去原帖查看" if post else "网页端不提供预览"
+    # 用 figcaption 而不是 <p>：这是对一份缺失附件的说明，不该按正文字号去读，
+    # 阅读器里 figcaption 已有更小更淡的样式。也刻意不套 <figure><img>——没有
+    # 任何图片地址可用，留个空 src 只会渲染成破图，比不写更糟。
+    return f"<figure><figcaption>{label}：{name}{tail}· {hint}</figcaption></figure>"
 
 
 def _telegram_photo_src(photo: LexborNode) -> str | None:

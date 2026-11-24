@@ -585,6 +585,17 @@ async function handleFetchFullContent(silent: boolean = false): Promise<void> {
   }
 }
 
+/**
+ * 正文里有图片加载失败（目前只会由 Telegram 的限时签名图触发）。
+ *
+ * 图片地址本身修不了，但重新解析原帖能拿到新签发的地址，所以这里就是
+ * 静默地走一遍全文重抓。静默的原因：用户并没有点任何按钮，弹「已成功
+ * 提取全文」会显得莫名其妙；重抓失败也保持原样，不打断阅读。
+ */
+function handleRepairImages(): void {
+  void handleFetchFullContent(true)
+}
+
 function applyArticle(article: Article, directContent: ArticleContent | null): void {
   openArticle.value = article
   feeds.openArticleId = article.id
@@ -1084,6 +1095,7 @@ function toggleAssistant(): void {
               :loading="contentLoading"
               :fetching-full-content="fetchingFullContent"
               @fetch-full-content="() => handleFetchFullContent(false)"
+              @repair-images="handleRepairImages"
             />
           </div>
         </template>

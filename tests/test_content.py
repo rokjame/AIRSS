@@ -949,6 +949,24 @@ def test_extract_telegram_document_keeps_title_as_link():
     assert 'href="https://t.me/meduzalive/150821"' in result.html
 
 
+def test_extract_telegram_document_says_web_has_no_preview():
+    """文档帖在网页端拿不到图，必须写清楚，否则读者以为是自己这边加载失败。"""
+    result = extract(_TELEGRAM_DOCUMENT, base_url="https://t.me/meduzalive/150821")
+    assert result is not None
+    assert "网页端不提供预览" in result.text
+    # 不能为了凑版面塞一个没有地址的 <img>，那只会变成破图
+    assert "<img" not in result.html
+
+
+def test_extract_telegram_document_without_post_says_no_preview():
+    """没有原帖地址时不能给出「点文件名可去原帖」这种做不到的指引。"""
+    bare = _TELEGRAM_DOCUMENT.replace(' data-post="meduzalive/150821"', "")
+    result = extract(bare, base_url=None)
+    assert result is not None
+    assert "不提供预览" in result.html
+    assert "去原帖查看" not in result.html
+
+
 def test_extract_telegram_keeps_media_in_document_order():
     """相册帖的图片与文字必须按原顺序排，不能把图都提到开头。"""
     result = extract(_TELEGRAM_ALBUM, base_url="https://t.me/durov/300")

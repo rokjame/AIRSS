@@ -35,6 +35,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   fetchFullContent: []
+  repairImages: []
 }>()
 
 const assistant = useAssistantStore()
@@ -138,6 +139,67 @@ function normalize(value: string): string {
 onBeforeUnmount(() => {
   if (flashTimer != null) window.clearTimeout(flashTimer)
 })
+
+// Telegram 的图片地址是限时签名，过期后一律 404。地址本身救不回来（token 是
+// 不透明加密串，改不出有效期），唯一办法是回原帖重新解析一次正文——重抓
+// 拿到的 <img src> 是新签发的，实测 404 → 200。
+//
+// 只在图片真的加载失败时才动手，且每篇文章只试一次：正文正常时不产生任何
+// 额外请求，失败重试也不会因为反复触发而把原站打出流量。限定 telesco 域名
+// 是因为别的站点破图原因五花八门（防盗链、下线），重抓正文帮不上忙。
+const TELESCO_HOST = /(^|\.)telesco\.pe$/
+let repairedArticleId: number | null = null
+
+/** 取出这张图真正的源站地址——开启图片缓存时 src 是本站的代理地址。 */
+function sourceOf(src: string): string {
+  try {
+    const url = new URL(src, window.location.href)
+    if (url.pathname === '/api/media/proxy') return url.searchParams.get('url') || ''
+  } catch {
+    return ''
+  }
+  return src
+}
+
+function onImageError(event: Event): void {
+  const target = event.target as HTMLElement | null
+  if (!target || target.tagName !== 'IMG') return
+  const source = sourceOf(target.getAttribute('src') || '')
+  if (!source) return
+  let host = ''
+  try {
+    host = new URL(source, window.location.href).hostname
+  } catch {
+    return
+  }
+  if (!TELESCO_HOST.test(host)) return
+  if (repairedArticleId === props.article.id) return
+  repairedArticleId = props.article.id
+  emit('repairImages')
+}
+
+// error 事件不冒泡，必须在捕获阶段挂在容器上；v-html 插入的 <img> 不归 Vue
+// 管，也只能这样拿到失败信号。
+function watchImageErrors(el: HTMLElement | null): void {
+  el?.addEventListener('error', onImageError, true)
+}
+
+watch(
+  bodyEl,
+  (el, prev) => {
+    prev?.removeEventListener('error', onImageError, true)
+    watchImageErrors(el)
+  },
+  { flush: 'post' },
+)
+
+// 换文章时允许再尝试一次
+watch(
+  () => props.article.id,
+  () => {
+    repairedArticleId = null
+  },
+)
 
 function onContentClick(event: MouseEvent): void {
   const target = event.target as HTMLElement
@@ -458,7 +520,11 @@ function onContentClick(event: MouseEvent): void {
   box-shadow: inset 0 -2px 0 var(--primary-color);
 }
 
+/* display: block 必须写：img 默认是 inline，`margin: auto` 在 inline 元素上
+   算出来是 0，Telegram 那种 324px 的小图就会紧贴左边、右侧空出半个版面，
+   看起来像"图没加载完"。块级化之后小图居中、大图撑满，两种情况都不留怪缝。 */
 .reading-body :deep(img) {
+  display: block;
   max-width: 100%;
   height: auto;
   border-radius: var(--radius-lg);
