@@ -114,6 +114,13 @@ _TELEGRAM_MIN_CHARS = 10
 _TELEGRAM_MENU_MARKERS = ("View In Channel", "View in Channel")
 # 一条消息的正文容器，只用来在媒体扫描时认出正文块。
 _TELEGRAM_TEXT_CLASS = "tgme_widget_message_text"
+# 老版本存的「文件」帖只有一行说明，没有图：`文件：<a href="t.me/频道/序号">名字</a>`
+# 或 `文件：名字`，后者没有链接但文件名后面紧跟括号里的体积。锚点必须落在频道
+# 单帖地址上，否则「据港交所文件：…」这类正常新闻也会命中。
+_TELEGRAM_FILE_CARD = re.compile(
+    r"文件：(?:<a\s[^>]*href=\"https?://t\.me/[^/\"\s]+/\d+\"[^>]*>|<[^>]+>)",
+    re.I,
+)
 
 # 一条消息里的媒体块，按文档顺序取。图片用背景图铺；视频是 <video> 套在播放器
 # 链接里；文件/语音是文档卡片；投票是选项列表。
@@ -160,9 +167,14 @@ _LD_SCRIPT_RE = re.compile(
 class ExtractedContent:
     html: str
     text: str
+    # 文档型帖在 embed 页里只有文件名，取不到任何图片地址；这里给出帖子页地址，
+    # 调用方可以再抓一次页面，从 og:image 拿到附件缩略图后重新抽取。
+    preview_url: str | None = None
 
 
-def extract(html: str, *, base_url: str | None = None) -> ExtractedContent | None:
+def extract(
+    html: str, *, base_url: str | None = None, telegram_preview: str | None = None
+) -> ExtractedContent | None:
     """从整页 HTML 里抽出正文。抽不出返回 None，由调用方记录错误。
 
     先走基于选择器打分的主路径；它只找到 <body> 这种兜底结果时，
@@ -171,10 +183,13 @@ def extract(html: str, *, base_url: str | None = None) -> ExtractedContent | Non
 
     最后统一过一遍段落还原：扁平正文（只有 `<br>` 或成片 `<div>`）在这里切成
     `<p>`，前端才有东西可套首行缩进与段间距。规则只看结构、不认站点。
+
+    `telegram_preview` 是调用方另外取到的附件缩略图地址（见
+    `_telegram_preview_image`）。只有文档型帖用得上，其他页面传了也不看。
     """
     tree = LexborHTMLParser(html)
 
-    telegram = _extract_telegram(tree, base_url=base_url)
+    telegram = _extract_telegram(tree, base_url=base_url, preview=telegram_preview)
     if telegram is not None:
         return telegram
 
@@ -245,7 +260,9 @@ def telegram_widget_url(url: str) -> str | None:
     return f"https://t.me/{segments[0]}/{segments[1]}?embed=1&discussion=0"
 
 
-def _extract_telegram(tree: LexborHTMLParser, *, base_url: str | None) -> ExtractedContent | None:
+def _extract_telegram(
+    tree: LexborHTMLParser, *, base_url: str | None, preview: str | None = None
+) -> ExtractedContent | None:
     """抽 Telegram 小部件的单条消息。不是小部件页就返回 None。
 
     小部件的结构：`.tgme_widget_message` 里依次是头像、频道名、被引用的上一条、
@@ -255,6 +272,9 @@ def _extract_telegram(tree: LexborHTMLParser, *, base_url: str | None) -> Extrac
 
     媒体按文档顺序穿插着重建，不能先图后文——相册帖里图片夹在几段文字中间，
     统一提到开头会读成两组不相干的内容。
+
+    `preview` 是文档型帖附件的缩略图地址。小部件页里没有这个地址（见
+    `_telegram_preview_image`），是调用方另外抓帖子页拿到的。
     """
     message = tree.css_first(".tgme_widget_message")
     if message is None:
@@ -267,12 +287,22 @@ def _extract_telegram(tree: LexborHTMLParser, *, base_url: str | None) -> Extrac
     post = _telegram_post_url(message, base_url)
     parts: list[str] = []
     has_media = False
+    needs_preview = False
     for node, kind in _telegram_blocks(message):
         if kind == "text":
             _absolutize_links(node, base_url or "https://t.me")
             parts.append(_telegram_paragraphs(node))
             continue
-        html = _telegram_media_html(node, kind=kind, post=post)
+        # 只有「文件」形式的图片帖去取缩略图。音频附件的 og:image 是频道头像，
+        # 拿它当附件预览会把一张头像放在正文里，比没有图更误导。
+        if kind == "document" and not _telegram_document_is_audio(node):
+            if preview:
+                html = _telegram_document_html(node, post=post, preview=preview)
+            else:
+                html = _telegram_document_html(node, post=post)
+                needs_preview = True
+        else:
+            html = _telegram_media_html(node, kind=kind, post=post)
         if html:
             parts.append(html)
             has_media = True
@@ -285,7 +315,11 @@ def _extract_telegram(tree: LexborHTMLParser, *, base_url: str | None) -> Extrac
     # 纯媒体帖（只发了一段视频）没有正文，不该因为字数不够被判失败
     if not has_media and len(text) < _TELEGRAM_MIN_CHARS:
         return None
-    return ExtractedContent(html=fragment, text=text)
+    return ExtractedContent(
+        html=fragment,
+        text=text,
+        preview_url=post if needs_preview else None,
+    )
 
 
 def _telegram_paragraphs(node: LexborNode) -> str:
@@ -392,14 +426,31 @@ def _telegram_figure(src: str, *, post: str | None, caption: str = "") -> str:
     return f"<figure>{img}{cap}</figure>"
 
 
-def _telegram_document_html(node: LexborNode, *, post: str | None) -> str:
-    """文件/语音卡片：只有标题和副标题，真正的文件地址同样会过期。
+def _telegram_document_is_audio(node: LexborNode) -> bool:
+    """这条附件是音频还是文件。
 
-    Telegram 以「文件」形式发的图片在网页端拿不到任何预览地址：embed 页里
-    没有 document_thumb，RSS 描述里没有 `<img>`，og:image 是频道头像。库里
-    这类帖子有上百篇，如果只留一行「文件：xxx.jpg」，读者看到的就是一个
-    没有配图、只有文件名的段落，很像图片加载失败。所以明确写清「网页端
-    不提供预览」，并把去原帖的入口留在同一个句子里。
+    音频帖的 og:image 是频道头像（Telegram 不给音频画波形封面），拿它当附件
+    预览会在正文里插一张频道头像，比没有图更误导，所以音频一律不去取缩略图。
+    """
+    icon = node.css_first(f".{_TELEGRAM_DOC_ICON}")
+    if icon is None:
+        return False
+    return "audio" in (icon.attributes.get("class") or "").split()
+
+
+def _telegram_document_html(
+    node: LexborNode, *, post: str | None, preview: str | None = None
+) -> str:
+    """文件/语音卡片：有缩略图就按图片渲染，没有才退成一行说明。
+
+    Telegram 以「文件」形式发的图片，小部件页里只有文件名和大小，没有
+    `document_thumb`；缩略图只在帖子页的 `og:image` 里，要由调用方另抓一次
+    传进来（见 `_telegram_preview_image`）。拿到就按普通图片渲染成 `<figure>`，
+    读者看到的就是附件本身；拿不到才退回一行说明，并把去原帖的入口留在
+    同一个句子里——只留一行「文件：xxx.jpg」很像图片加载失败。
+
+    真正的附件地址是带有效期的签名链接，存进正文明天就打不开，所以任何
+    情况下都不写原文件地址。
     """
     title_node = node.css_first(".tgme_widget_message_document_title")
     extra_node = node.css_first(".tgme_widget_message_document_extra")
@@ -407,18 +458,53 @@ def _telegram_document_html(node: LexborNode, *, post: str | None) -> str:
     extra = _normalized_text(extra_node) if extra_node is not None else ""
     if not title:
         title = "附件"
-    icon = node.css_first(f".{_TELEGRAM_DOC_ICON}")
-    classes = (icon.attributes.get("class") or "").split() if icon is not None else []
-    label = "音频" if "audio" in classes else "文件"
+    label = "音频" if _telegram_document_is_audio(node) else "文件"
     name = html_lib.escape(title)
-    if post:
-        name = f'<a href="{html_lib.escape(post, quote=True)}">{name}</a>'
     tail = f"（{html_lib.escape(extra)}）" if extra else ""
-    hint = "网页端不提供预览，点文件名可去原帖查看" if post else "网页端不提供预览"
+
+    link = f'<a href="{html_lib.escape(post, quote=True)}">{name}</a>' if post else name
+    caption = f"{label}：{link}{tail}"
+
+    if preview:
+        # 图片外层不包 <a>：正文图片的默认行为是点开灯箱，包了链接会跳去外站。
+        # 去原帖的入口放在说明里的文件名上，和没有缩略图时的写法一致。
+        # 缩略图是 Telegram 给的 320px 上限，看不清时正好点文件名去原帖。
+        src = html_lib.escape(preview, quote=True)
+        return f'<figure><img src="{src}" alt=""><figcaption>{caption}</figcaption></figure>'
+
+    # 只有帖子页没给出 og:image 时才会走到这里。这时不能声称「网页端不提供
+    # 预览」——预览是有的，只是这次没取到；直接给去原帖的入口就够。
     # 用 figcaption 而不是 <p>：这是对一份缺失附件的说明，不该按正文字号去读，
-    # 阅读器里 figcaption 已有更小更淡的样式。也刻意不套 <figure><img>——没有
-    # 任何图片地址可用，留个空 src 只会渲染成破图，比不写更糟。
-    return f"<figure><figcaption>{label}：{name}{tail}· {hint}</figcaption></figure>"
+    # 阅读器里 figcaption 已有更小更淡的样式。也刻意不套空的 <img>——空 src
+    # 只会渲染成破图，比不写更糟。
+    hint = "点文件名可去原帖查看" if post else ""
+    suffix = f" · {hint}" if hint else ""
+    return f"<figure><figcaption>{caption}{suffix}</figcaption></figure>"
+
+
+_TELEGRAM_OG_IMAGE_RE = re.compile(
+    r'<meta[^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\'][^>]+content=["\']([^"\']+)["\']',
+    re.IGNORECASE,
+)
+_TELEGRAM_OG_IMAGE_REVERSED_RE = re.compile(
+    r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+(?:property|name)=["\'](?:og:image|twitter:image)["\']',
+    re.IGNORECASE,
+)
+
+
+def _telegram_preview_image(html: str) -> str | None:
+    """从 Telegram 帖子页里取附件缩略图地址。
+
+    帖子页没有正文（`tgme_widget_message` 出现 0 次），只有 og:meta，所以
+    这里不做 DOM 解析，直接找 meta 标签——属性顺序两种写法都存在，各试一次。
+    """
+    for pattern in (_TELEGRAM_OG_IMAGE_RE, _TELEGRAM_OG_IMAGE_REVERSED_RE):
+        match = pattern.search(html)
+        if match is not None:
+            src = html_lib.unescape(match.group(1)).strip()
+            if src.startswith(("http://", "https://")):
+                return src
+    return None
 
 
 def _telegram_photo_src(photo: LexborNode) -> str | None:
@@ -867,8 +953,15 @@ def needs_full_text(stored: dict[str, object] | None) -> bool:
     - `feed`：订阅源自己给了长文（content:encoded），也没必要抓。
     - `excerpt`：订阅源只给了摘要，需要补抓。
 
-    唯一的例外是老版本把 Telegram 页面的操作按钮存成了正文：那时 source 也是
-    `fetch`，但内容只有一排 Download / Context / Embed，这种必须重抓。
+    两类例外必须重抓，即使 source 是 `fetch`：
+
+    1. 老版本把 Telegram 页面的操作按钮当正文存了下来：内容只有一排
+       Download / Context / Embed。
+    2. Telegram 的「文件」帖只存下了文件名，没有图。附件的缩略图在帖子页的
+       og:image 里，是后来才接上的能力，此前抓的 100 多篇都没有图，重抓一次
+       就能补上。判断依据是「文件：」后面紧跟 t.me 链接——正文里顺口提到
+       「据港交所文件：…」的普通帖子不会命中，那种后面跟的是正文而不是链接。
+       音频帖不算：它没有附件缩略图，重抓也变不出图，只会白跑一趟。
 
     「正文没有段落」不算在内：段落还原在读取侧做（见 `blocks.py`），老数据不用
     联网重抓就能补出段落。
@@ -877,7 +970,36 @@ def needs_full_text(stored: dict[str, object] | None) -> bool:
         return True
     if is_telegram_menu_text(str(stored.get("text") or "")):
         return True
-    return stored.get("source") == "excerpt"
+    if stored.get("source") == "excerpt":
+        return True
+    return _is_legacy_file_card(str(stored.get("html") or ""))
+
+
+# 「文件」帖的正文一般就一两行说明，最长的一篇 406 字。放宽到 600 字
+# （与 EXCERPT_MAX_CHARS 同量级）仍能兜住，又不至于把带着附件链接的长文也算进来。
+_TELEGRAM_CAPTION_MAX_CHARS = 600
+
+
+def _is_legacy_file_card(html: str) -> bool:
+    """正文是不是老版本存的「文件」帖：只有文件名，没有图。
+
+    有四种历史写法，都要补图：
+    - `<p>文件：<a href="t.me/...">名字</a>（体积）</p>`：2026-11 之前抓的，
+      当时以为网页端拿不到附件预览。有 107 篇。
+    - `<figure><figcaption>…网页端不提供预览…</figcaption></figure>`：修到一半时的
+      错误结论，有 8 篇。「不提供预览」这句话只出现在那一版，是个可靠的标记，
+      换成新写法后这句就没了，不会反复重抓。
+
+    补过之后正文里一定有 `<img>`（取到缩略图）或 `<figure>`（没取到，退化成附件
+    卡片）——两种都直接返回 False，否则缩略图取不到时会每次打开都重抓一遍。
+    """
+    if "不提供预览" in html:
+        return True
+    if "<img" in html or "<figure" in html:
+        return False
+    if len(plain_text(html)) > _TELEGRAM_CAPTION_MAX_CHARS:
+        return False
+    return _TELEGRAM_FILE_CARD.search(html) is not None
 
 
 async def article_url(db: Database, article_id: int) -> str | None:
@@ -956,6 +1078,19 @@ async def fetch_full_content(
     page = _decode(result.body, result.content_type)
 
     extracted = extract(page, base_url=result.final_url)
+    if extracted is not None and extracted.preview_url:
+        # 文档型帖：小部件页只给了文件名，附件的缩略图在帖子页的 og:image 里。
+        # 这一跳是锦上添花——失败就保留附件卡片，不能把整次补抓判成失败。
+        preview = await _fetch_telegram_preview(
+            extracted.preview_url, client=client, resolver=resolver
+        )
+        if preview:
+            with_preview = extract(
+                page, base_url=result.final_url, telegram_preview=preview
+            )
+            if with_preview is not None:
+                extracted = with_preview
+
     if extracted is None:
         await save_content_error(
             db,
@@ -974,6 +1109,30 @@ async def fetch_full_content(
         now=now,
     )
     return await get_content(db, article_id)
+
+
+async def _fetch_telegram_preview(
+    post: str,
+    *,
+    client: httpx.AsyncClient | None,
+    resolver: object,
+) -> str | None:
+    """抓 Telegram 帖子页，取附件缩略图地址。任何失败都返回 None。
+
+    帖子页没有正文（`tgme_widget_message` 出现 0 次），只有 og:meta，所以
+    这里不做正文抽取，只找 meta 标签。
+
+    这一步是锦上添花：正文已经在上一跳拿到了，缩略图取不到就让正文保持
+    「只有文件名」的降级形态，不该因为多抓一次失败把整篇标成错误。
+    """
+    try:
+        result = await fetch(post, client=client, resolver=resolver)
+    except Exception as exc:  # noqa: BLE001 - 缩略图取不到不影响正文
+        log.info("取 Telegram 附件缩略图失败 url=%s: %s", post, exc)
+        return None
+    if result.status == 304 or not result.body:
+        return None
+    return _telegram_preview_image(_decode(result.body, result.content_type))
 
 
 # 页面里声明的字符集：<meta charset="gb2312"> 或 <meta http-equiv=... content="text/html; charset=gbk">

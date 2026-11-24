@@ -832,6 +832,58 @@ def test_needs_full_text_does_not_refetch_for_missing_paragraphs():
     assert needs_full_text(None) is True
 
 
+def test_needs_full_text_refetches_legacy_file_card():
+    """老版本存的「文件」帖只有一行文件名，补图要重抓一次。"""
+    from airss.feed.content import needs_full_text
+
+    legacy = {
+        "html": (
+            '<p>文件：<a href="https://t.me/clsvip/37725">公告全知道20261122.png</a>'
+            "（3.5 MB）</p><p>#魅视科技</p>"
+        ),
+        "text": "文件：公告全知道20261122.png（3.5 MB） #魅视科技",
+        "source": "fetch",
+    }
+    assert needs_full_text(legacy) is True
+
+
+def test_needs_full_text_ignores_normal_news_mentioning_files():
+    """「据港交所文件：小米回购…」不是附件卡，不该因为这两个字就重抓。"""
+    from airss.feed.content import needs_full_text
+
+    news = {
+        "html": "<p>据港交所文件：小米集团于11月24日耗资4990万港元回购190万股B类股份。</p>",
+        "text": "据港交所文件：小米集团于11月24日耗资4990万港元回购190万股B类股份。",
+        "source": "fetch",
+    }
+    assert needs_full_text(news) is False
+
+
+def test_needs_full_text_stops_after_file_card_gains_image():
+    """补过图或已退化成附件卡片的，不再重复重抓。"""
+    from airss.feed.content import needs_full_text
+
+    with_image = {
+        "html": (
+            '<figure><img src="https://cdn1.telesco.pe/file/x.jpg" alt="">'
+            '<figcaption>文件：公告全知道20261122.png（3.5 MB）</figcaption></figure>'
+        ),
+        "text": "文件：公告全知道20261122.png（3.5 MB）",
+        "source": "fetch",
+    }
+    assert needs_full_text(with_image) is False
+
+    card_only = {
+        "html": (
+            '<figure><figcaption>文件：<a href="https://t.me/clsvip/37725">'
+            "公告全知道20261122.png</a>（3.5 MB）· 点文件名可去原帖查看</figcaption></figure>"
+        ),
+        "text": "文件：公告全知道20261122.png（3.5 MB）",
+        "source": "fetch",
+    }
+    assert needs_full_text(card_only) is False
+
+
 def test_is_telegram_menu_text_spots_legacy_junk():
     """老版本把按钮排当成正文存了下来，这些条目必须重抓。"""
     from airss.feed.content import is_telegram_menu_text
@@ -912,6 +964,23 @@ _TELEGRAM_DOCUMENT = """<!doctype html>
 </div>
 </body></html>"""
 
+# 文件型附件（图片以「文件」形式发出）。og:image 是附件缩略图，值得去取。
+_TELEGRAM_FILE_DOCUMENT = """<!doctype html>
+<html><body>
+<div class="tgme_widget_message" data-post="clsvip/37772">
+  <div class="tgme_widget_message_bubble">
+    <a class="tgme_widget_message_document_wrap" href="https://t.me/clsvip/37772">
+      <div class="tgme_widget_message_document_icon accent_bg"></div>
+      <div class="tgme_widget_message_document">
+        <div class="tgme_widget_message_document_title">机构调研20261124-1.png</div>
+        <div class="tgme_widget_message_document_extra">268.1 KB</div>
+      </div>
+    </a>
+    <div class="tgme_widget_message_text js-message_text">【机构调研】这家半导体材料供应商化学机械抛光液全球市场占有率逐年提升。</div>
+  </div>
+</div>
+</body></html>"""
+
 # 相册帖：十张图夹在文字中间，统一提到开头会读成两组不相干的内容。
 _TELEGRAM_ALBUM = """<!doctype html>
 <html><body>
@@ -949,21 +1018,46 @@ def test_extract_telegram_document_keeps_title_as_link():
     assert 'href="https://t.me/meduzalive/150821"' in result.html
 
 
-def test_extract_telegram_document_says_web_has_no_preview():
-    """文档帖在网页端拿不到图，必须写清楚，否则读者以为是自己这边加载失败。"""
-    result = extract(_TELEGRAM_DOCUMENT, base_url="https://t.me/meduzalive/150821")
+def test_extract_telegram_document_shows_preview_when_available():
+    """文件型附件的缩略图来自帖子页 og:image，拿到就该按图片渲染。"""
+    result = extract(
+        _TELEGRAM_FILE_DOCUMENT,
+        base_url="https://t.me/clsvip/37772",
+        telegram_preview="https://cdn1.telesco.pe/file/thumb.jpg",
+    )
     assert result is not None
-    assert "网页端不提供预览" in result.text
+    assert 'src="https://cdn1.telesco.pe/file/thumb.jpg"' in result.html
+    # 附件名要留着，读者才知道这是哪份文件
+    assert "机构调研20261124-1.png" in result.text
+    assert result.preview_url is None
+
+
+def test_extract_telegram_document_asks_for_post_page_without_preview():
+    """没有缩略图时把帖子页地址交回给调用方，好让它再抓一次。"""
+    result = extract(_TELEGRAM_FILE_DOCUMENT, base_url="https://t.me/clsvip/37772")
+    assert result is not None
+    assert result.preview_url == "https://t.me/clsvip/37772"
     # 不能为了凑版面塞一个没有地址的 <img>，那只会变成破图
     assert "<img" not in result.html
+    # 「网页端不提供预览」是错的：og:image 里其实有，只是这次没去取
+    assert "不提供预览" not in result.html
 
 
-def test_extract_telegram_document_without_post_says_no_preview():
-    """没有原帖地址时不能给出「点文件名可去原帖」这种做不到的指引。"""
-    bare = _TELEGRAM_DOCUMENT.replace(' data-post="meduzalive/150821"', "")
+def test_extract_telegram_audio_document_does_not_ask_for_preview():
+    """音频的 og:image 是频道头像，拿来当预览会往正文里插一张头像。"""
+    result = extract(_TELEGRAM_DOCUMENT, base_url="https://t.me/meduzalive/150821")
+    assert result is not None
+    assert result.preview_url is None
+    assert "音频" in result.text
+
+
+def test_extract_telegram_document_falls_back_to_caption_without_post():
+    """帖子页地址都没有时，只能给一行说明，且不能承诺做不到的事。"""
+    bare = _TELEGRAM_FILE_DOCUMENT.replace(' data-post="clsvip/37772"', "")
     result = extract(bare, base_url=None)
     assert result is not None
-    assert "不提供预览" in result.html
+    assert result.preview_url is None
+    assert "机构调研20261124-1.png" in result.html
     assert "去原帖查看" not in result.html
 
 
@@ -997,4 +1091,103 @@ def test_extract_telegram_media_only_post_is_not_rejected():
     result = extract(bare, base_url="https://t.me/durov/546")
     assert result is not None
     assert "https://cdn4.telesco.pe/thumb.jpg" in result.html
+
+
+# 帖子页：没有正文，只有 og:meta。实抓过 clsvip/37772，结构就是这样。
+_TELEGRAM_POST_PAGE = """<!doctype html>
+<html><head>
+<meta property="og:title" content="频道名">
+<meta property="og:image" content="https://cdn1.telesco.pe/file/thumb-abc.jpg">
+<meta property="og:description" content="文件说明">
+</head><body><script>location.hash=''</script></body></html>"""
+
+
+async def test_fetch_full_content_takes_thumbnail_from_post_page(db, clock):
+    """文档型帖要抓两跳：小部件页拿正文，帖子页拿附件缩略图。"""
+    article_id = await make_article(db, clock, url="https://t.me/clsvip/37772")
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        body = _TELEGRAM_POST_PAGE if "embed=" not in str(request.url) else _TELEGRAM_FILE_DOCUMENT
+        return httpx.Response(200, content=body.encode(), headers={"content-type": "text/html"})
+
+    resolver = fake_resolver({"t.me": ["149.154.167.99"]})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await fetch_full_content(
+            db, article_id, now=clock, client=client, resolver=resolver
+        )
+
+    # 先小部件页、后帖子页，顺序固定
+    assert len(seen) == 2
+    assert "embed=1" in seen[0]
+    assert "embed=" not in seen[1]
+    assert result is not None
+    html = str(result["html"])
+    assert 'src="https://cdn1.telesco.pe/file/thumb-abc.jpg"' in html
+    # 附件名与大小仍然在正文里，读者知道这是哪份文件
+    assert "机构调研20261124-1.png" in str(result["text"])
+
+
+async def test_fetch_full_content_keeps_text_when_post_page_fails(db, clock):
+    """帖子页打不开时正文不能丢，只是退成一行附件说明。"""
+    article_id = await make_article(db, clock, url="https://t.me/clsvip/37772")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "embed=" in str(request.url):
+            return httpx.Response(
+                200,
+                content=_TELEGRAM_FILE_DOCUMENT.encode(),
+                headers={"content-type": "text/html"},
+            )
+        return httpx.Response(500, content=b"boom")
+
+    resolver = fake_resolver({"t.me": ["149.154.167.99"]})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        result = await fetch_full_content(
+            db, article_id, now=clock, client=client, resolver=resolver
+        )
+
+    assert result is not None
+    assert result["source"] == "fetch"
+    assert result["error"] is None
+    html = str(result["html"])
+    assert "<img" not in html
+    assert "机构调研20261124-1.png" in html
+
+
+async def test_fetch_full_content_skips_post_page_for_audio(db, clock):
+    """音频附件的 og:image 是频道头像，不该为它多抓一次帖子页。"""
+    article_id = await make_article(db, clock, url="https://t.me/meduzalive/150821")
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(
+            200, content=_TELEGRAM_DOCUMENT.encode(), headers={"content-type": "text/html"}
+        )
+
+    resolver = fake_resolver({"t.me": ["149.154.167.99"]})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await fetch_full_content(db, article_id, now=clock, client=client, resolver=resolver)
+
+    assert len(seen) == 1
+
+
+async def test_fetch_full_content_skips_post_page_for_plain_posts(db, clock):
+    """普通 Telegram 相册帖没有文档块，不该多抓一次帖子页。"""
+    article_id = await make_article(db, clock, url="https://t.me/durov/300")
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(
+            200, content=_TELEGRAM_ALBUM.encode(), headers={"content-type": "text/html"}
+        )
+
+    resolver = fake_resolver({"t.me": ["149.154.167.99"]})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        await fetch_full_content(db, article_id, now=clock, client=client, resolver=resolver)
+
+    assert len(seen) == 1
 
