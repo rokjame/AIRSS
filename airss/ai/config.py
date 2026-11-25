@@ -37,6 +37,12 @@ MODEL_SLOTS = (FEATURE_SUMMARY, FEATURE_TRANSLATE, FEATURE_CHAT, FEATURE_EMBEDDI
 
 DEFAULT_BUDGET_MICROS = 10_000_000  # $10/月，够个人实例用，也能挡住失控的循环
 
+# 每篇标签抽取是一次完整的对话请求（约 800~1200 token）。一天几千篇全打一遍
+# 既不划算也没必要——标签只是列表里的筛选项，晚一点补上不影响阅读。
+# 所以默认按「每 60 分钟最多 20 篇」限速，一天上限约 480 篇。
+DEFAULT_TAGGING_INTERVAL_MINUTES = 60
+DEFAULT_TAGGING_MAX_PER_RUN = 20
+
 
 @dataclass(frozen=True)
 class ModelSettings:
@@ -80,6 +86,10 @@ class AiConfig:
     target_language: str = "简体中文"
     monthly_budget_micros: int = DEFAULT_BUDGET_MICROS
     tagging_enabled: bool = False
+    # 标签抽取的限速。0 表示不限（每轮巡检都跑 / 不设每日上限）。
+    tagging_interval_minutes: int = DEFAULT_TAGGING_INTERVAL_MINUTES
+    tagging_max_per_run: int = DEFAULT_TAGGING_MAX_PER_RUN
+    tagging_daily_limit: int = 0
 
     @property
     def configured(self) -> bool:
@@ -102,6 +112,9 @@ class AiConfig:
             "target_language": self.target_language,
             "monthly_budget_micros": self.monthly_budget_micros,
             "tagging_enabled": self.tagging_enabled,
+            "tagging_interval_minutes": self.tagging_interval_minutes,
+            "tagging_max_per_run": self.tagging_max_per_run,
+            "tagging_daily_limit": self.tagging_daily_limit,
             "configured": self.configured,
             "supports_embeddings": self.supports_embeddings,
         }
@@ -140,6 +153,15 @@ class AiConfig:
                 updates.get("monthly_budget_micros"), self.monthly_budget_micros
             ),
             tagging_enabled=_as_bool(updates.get("tagging_enabled"), self.tagging_enabled),
+            tagging_interval_minutes=_as_int(
+                updates.get("tagging_interval_minutes"), self.tagging_interval_minutes
+            ),
+            tagging_max_per_run=_as_int(
+                updates.get("tagging_max_per_run"), self.tagging_max_per_run
+            ),
+            tagging_daily_limit=_as_int(
+                updates.get("tagging_daily_limit"), self.tagging_daily_limit
+            ),
         )
 
 
@@ -199,6 +221,13 @@ def _from_json(raw: str, box: SecretBox) -> AiConfig:
             data.get("monthly_budget_micros"), DEFAULT_BUDGET_MICROS
         ),
         tagging_enabled=bool(data.get("tagging_enabled")),
+        tagging_interval_minutes=_as_int(
+            data.get("tagging_interval_minutes"), DEFAULT_TAGGING_INTERVAL_MINUTES
+        ),
+        tagging_max_per_run=_as_int(
+            data.get("tagging_max_per_run"), DEFAULT_TAGGING_MAX_PER_RUN
+        ),
+        tagging_daily_limit=_as_int(data.get("tagging_daily_limit"), 0),
     )
 
 
@@ -240,6 +269,8 @@ def build_provider(
 
 __all__ = [
     "DEFAULT_BUDGET_MICROS",
+    "DEFAULT_TAGGING_INTERVAL_MINUTES",
+    "DEFAULT_TAGGING_MAX_PER_RUN",
     "MODEL_SLOTS",
     "PROVIDERS",
     "PROVIDER_ANTHROPIC",

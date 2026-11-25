@@ -22,6 +22,10 @@ const CONFIG = {
   target_language: '简体中文',
   monthly_budget_micros: 10_000_000,
   tagging_enabled: false,
+  tagging_interval_minutes: 60,
+  tagging_max_per_run: 20,
+  tagging_daily_limit: 0,
+  tagging_pending: 1234,
   configured: true,
   supports_embeddings: false,
 }
@@ -60,6 +64,7 @@ function stubBackend(modelsResult: unknown): Calls {
       if (url.includes('/api/admin/ai/config')) {
         if (init?.method === 'PUT') {
           calls.saves += 1
+          calls.bodies.push(init.body ? JSON.parse(String(init.body)) : null)
           return new Response(JSON.stringify(CONFIG), { status: 200 })
         }
         return new Response(JSON.stringify(CONFIG), { status: 200 })
@@ -210,5 +215,86 @@ describe('设置页 AI 面板：密钥保存与模型下拉', () => {
     expect(wrapper.text()).toContain('点右侧按钮从服务商读取模型清单')
     // 输入框仍然可用
     expect(wrapper.findAll('input[role="combobox"]').length).toBeGreaterThanOrEqual(4)
+  })
+})
+
+describe('设置页 AI 面板：标签抽取的开关与限量', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    vi.unstubAllGlobals()
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    })
+  })
+
+  /** 三个限速数字框：间隔 / 每轮篇数 / 每日上限。 */
+  function limitInputs(wrapper: Awaited<ReturnType<typeof mountSettings>>) {
+    return wrapper.findAll('.ant-input-number input')
+  }
+
+  /**
+   * 标签开关。不能用「页面上最后一个 switch」——其余标签页是 v-show，
+   * 那些开关仍在 DOM 里，顺序会随模板调整而变。
+   */
+  function taggingSwitch(wrapper: Awaited<ReturnType<typeof mountSettings>>) {
+    return wrapper.find('[data-testid="switch-tagging"]')
+  }
+
+  it('关闭标签时三个限量输入框是禁用的，并显示积压篇数', async () => {
+    stubBackend({ ok: true, models: [], message: '' })
+    const wrapper = await mountSettings()
+
+    expect(limitInputs(wrapper)).toHaveLength(3)
+    for (const input of limitInputs(wrapper)) {
+      expect((input.element as HTMLInputElement).disabled).toBe(true)
+    }
+    expect(wrapper.text()).toContain('1234')
+    expect(wrapper.text()).toContain('篇待抽取')
+  })
+
+  it('打开开关后输入框可用，并按间隔与每轮篇数算出每日估算', async () => {
+    stubBackend({ ok: true, models: [], message: '' })
+    const wrapper = await mountSettings()
+
+    await taggingSwitch(wrapper).trigger('click')
+    await flushPromises()
+
+    for (const input of limitInputs(wrapper)) {
+      expect((input.element as HTMLInputElement).disabled).toBe(false)
+    }
+    // 60 分钟一轮、每轮 20 篇 → 一天 24 轮 480 篇
+    expect(wrapper.text()).toContain('480')
+  })
+
+  it('保存时把三项限量一起提交，后端才不会退回默认值', async () => {
+    const calls = stubBackend({ ok: true, models: [], message: '' })
+    const wrapper = await mountSettings()
+
+    await taggingSwitch(wrapper).trigger('click')
+    const inputs = limitInputs(wrapper)
+    await inputs[0]!.setValue('15')
+    await inputs[1]!.setValue('5')
+    await inputs[2]!.setValue('120')
+
+    const save = wrapper.findAll('button').find((b) => b.text().includes('保存 AI 配置与调度策略'))
+    await save!.trigger('click')
+    await flushPromises()
+
+    expect(calls.saves).toBe(1)
+    const body = calls.bodies.at(-1) as Record<string, number | boolean>
+    expect(body.tagging_enabled).toBe(true)
+    expect(body.tagging_interval_minutes).toBe(15)
+    expect(body.tagging_max_per_run).toBe(5)
+    expect(body.tagging_daily_limit).toBe(120)
   })
 })

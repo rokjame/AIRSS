@@ -17,7 +17,7 @@ import logging
 import re
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from airss.ai.config import AiConfig
 from airss.ai.prompts import TAGGING
@@ -279,6 +279,22 @@ async def articles_needing_extraction(db: Database, *, limit: int = 50) -> list[
     return [int(row["id"]) for row in rows]
 
 
+async def count_pending(db: Database) -> int:
+    """还有多少篇没抽过。设置页拿它说明"按当前速度还要多久"。"""
+    row = await db.fetch_one(
+        "SELECT COUNT(*) AS n FROM articles WHERE enriched_at IS NULL"
+    )
+    return int(row["n"]) if row else 0
+
+
+async def count_enriched_since(db: Database, *, since: datetime) -> int:
+    """从某个时刻到现在抽了多少篇，用来卡每日上限。"""
+    row = await db.fetch_one(
+        "SELECT COUNT(*) AS n FROM articles WHERE enriched_at >= ?", (to_iso(since),)
+    )
+    return int(row["n"]) if row else 0
+
+
 async def enrich_pending(
     db: Database,
     *,
@@ -287,11 +303,28 @@ async def enrich_pending(
     now: datetime,
     limit: int = 50,
 ) -> EnrichResult:
-    """批量抽取。关闭时直接返回，不产生任何调用。"""
+    """批量抽取。关闭时直接返回，不产生任何调用。
+
+    `limit` 由调用方按设置项传进来；这里再叠一层每日上限——一次抓取能灌进
+    几百篇，只看单轮上限的话一天下来照样能把额度烧光。
+    """
     if not config.tagging_enabled:
         return EnrichResult(processed=0, failed=0, skipped=0, reason="内容增强已关闭")
     if not config.configured:
         return EnrichResult(processed=0, failed=0, skipped=0, reason="未配置 AI 服务")
+
+    if config.tagging_daily_limit > 0:
+        done = await count_enriched_since(db, since=now - timedelta(days=1))
+        if done >= config.tagging_daily_limit:
+            return EnrichResult(
+                processed=0,
+                failed=0,
+                skipped=0,
+                reason=f"已达每日上限 {config.tagging_daily_limit} 篇",
+            )
+        limit = min(limit, config.tagging_daily_limit - done)
+    if limit <= 0:
+        return EnrichResult(processed=0, failed=0, skipped=0)
 
     pending = await articles_needing_extraction(db, limit=limit)
     if not pending:
@@ -510,6 +543,8 @@ __all__ = [
     "EntityRow",
     "Extraction",
     "articles_needing_extraction",
+    "count_enriched_since",
+    "count_pending",
     "delete_tag",
     "enrich_pending",
     "entity_exists",

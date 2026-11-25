@@ -312,6 +312,10 @@ export interface AiAdminConfig {
   target_language: string
   monthly_budget_micros: number
   tagging_enabled: boolean
+  tagging_interval_minutes: number
+  tagging_max_per_run: number
+  tagging_daily_limit: number
+  tagging_pending: number
   configured: boolean
   supports_embeddings: boolean
 }
@@ -326,6 +330,9 @@ export interface AiAdminConfigUpdate {
   target_language?: string
   monthly_budget_micros?: number
   tagging_enabled?: boolean
+  tagging_interval_minutes?: number
+  tagging_max_per_run?: number
+  tagging_daily_limit?: number
 }
 
 export interface AiTestResponse {

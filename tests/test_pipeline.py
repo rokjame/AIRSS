@@ -118,8 +118,15 @@ async def enable_ai(
     tagging: bool = False,
     auto_translate: bool = False,
     target_language: str = "简体中文",
+    tagging_interval_minutes: int = 0,
+    tagging_max_per_run: int = 20,
+    tagging_daily_limit: int = 0,
 ) -> AiConfig:
-    """写配置。走真正的 save 路径，保证加密与序列化一致。"""
+    """写配置。走真正的 save 路径，保证加密与序列化一致。
+
+    标签抽取的间隔默认写成 0：多数用例要在同一进程里连跑几轮验证「不会重复
+    抽取」，而生产默认的 60 分钟节流会让第二轮直接被跳过，测不到想测的东西。
+    """
     cfg = AiConfig(
         provider="openai_compatible",
         base_url="https://api.example.com/v1",
@@ -128,6 +135,9 @@ async def enable_ai(
         auto_translate_titles=auto_translate,
         target_language=target_language,
         tagging_enabled=tagging,
+        tagging_interval_minutes=tagging_interval_minutes,
+        tagging_max_per_run=tagging_max_per_run,
+        tagging_daily_limit=tagging_daily_limit,
     )
     await ai_config.save(db_of(client), box_of(client), cfg)
     return cfg
@@ -382,6 +392,216 @@ async def test_deleting_tag_does_not_bring_it_back(
     await pipe.run_once()
     await pipe.run_once()
     assert await enrich.list_tags(db_of(client), user_id=1) == []
+
+
+# ---- 标签抽取的限速与每日上限 ----
+
+
+def _stub_tagging(
+    monkeypatch: pytest.MonkeyPatch, cfg: AiConfig, payload: str
+) -> FakeCompletionProvider:
+    """把 service 换成固定返回的假实现，标签用例都这么用。"""
+    provider = FakeCompletionProvider(payload)
+    service = FakeService(cfg, provider)
+
+    async def fake_service_for(db: Any, box: Any, *, now: datetime, config: Any = None) -> Any:
+        return service
+
+    monkeypatch.setattr(search_pipeline, "service_for", fake_service_for)
+    monkeypatch.setattr(
+        ai_config, "build_provider", lambda cfg, *, feature, client=None: FakeEmbeddingProvider()
+    )
+    return provider
+
+
+@pytest.mark.asyncio
+async def test_tagging_interval_blocks_second_run(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """间隔没到，第二轮巡检不该再发请求——每篇都是一次完整对话调用。"""
+    await login_admin(client)
+    seed_articles(client, ["第一篇文章", "第二篇文章"])
+    cfg = await enable_ai(
+        client, embedding=MODEL, tagging=True, tagging_interval_minutes=60, tagging_max_per_run=1
+    )
+    provider = _stub_tagging(monkeypatch, cfg, '{"tags": ["甲"], "entities": []}')
+
+    pipe = search_pipeline.Pipeline(db_of(client), box_of(client), clock=clock_of(client))
+    first = await pipe.run_once()
+    assert first.enriched == 1
+    assert len(provider.calls) == 1
+
+    # 第二轮：被间隔挡住，一篇都不抽
+    second = await pipe.run_once()
+    assert second.enriched == 0
+    assert len(provider.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_tagging_zero_interval_runs_every_round(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """间隔填 0 表示不节流，按每轮上限一直补。"""
+    await login_admin(client)
+    seed_articles(client, ["甲文", "乙文"])
+    cfg = await enable_ai(
+        client, embedding=MODEL, tagging=True, tagging_interval_minutes=0, tagging_max_per_run=1
+    )
+    provider = _stub_tagging(monkeypatch, cfg, '{"tags": ["乙"], "entities": []}')
+
+    pipe = search_pipeline.Pipeline(db_of(client), box_of(client), clock=clock_of(client))
+    await pipe.run_once()
+    await pipe.run_once()
+
+    assert len(provider.calls) == 2
+    assert await enrich.count_pending(db_of(client)) == 0
+
+
+@pytest.mark.asyncio
+async def test_tagging_max_per_run_caps_the_batch(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """一轮只该抽 `tagging_max_per_run` 篇，剩下的留给下一轮。"""
+    await login_admin(client)
+    seed_articles(client, [f"文章 {i}" for i in range(6)])
+    cfg = await enable_ai(
+        client, embedding=MODEL, tagging=True, tagging_interval_minutes=0, tagging_max_per_run=2
+    )
+    provider = _stub_tagging(monkeypatch, cfg, '{"tags": ["丙"], "entities": []}')
+
+    pipe = search_pipeline.Pipeline(db_of(client), box_of(client), clock=clock_of(client))
+    result = await pipe.run_once()
+
+    assert result.enriched == 2
+    assert len(provider.calls) == 2
+    assert await enrich.count_pending(db_of(client)) == 4
+
+
+@pytest.mark.asyncio
+async def test_tagging_daily_limit_stops_the_batch(client: httpx.AsyncClient) -> None:
+    """已达每日上限时直接返回原因，决不能再调模型。"""
+    await login_admin(client)
+    seed_articles(client, [f"文章 {i}" for i in range(3)])
+    cfg = await enable_ai(client, tagging=True, tagging_daily_limit=2)
+
+    class CountingService:
+        calls = 0
+
+        async def run(self, **kwargs: Any) -> Any:
+            CountingService.calls += 1
+            raise AssertionError("已达上限时不该调用模型")
+
+    # 先手工把两篇标成今天已抽过
+    db = db_of(client)
+    now = clock_of(client).now()
+    for article_id in (1, 2):
+        await enrich.save_extraction(
+            db,
+            article_id=article_id,
+            extraction=enrich.Extraction(tags=[], entities=[]),
+            now=now,
+        )
+
+    result = await enrich.enrich_pending(
+        db, config=cfg, service=CountingService(), now=now, limit=10
+    )
+
+    assert result.processed == 0
+    assert "每日上限" in result.reason
+    assert CountingService.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_tagging_daily_limit_shortens_the_batch(client: httpx.AsyncClient) -> None:
+    """离上限只剩一篇时，这一轮就只抽一篇。"""
+    await login_admin(client)
+    seed_articles(client, [f"文章 {i}" for i in range(5)])
+    cfg = await enable_ai(client, tagging=True, tagging_daily_limit=2)
+
+    db = db_of(client)
+    now = clock_of(client).now()
+    await enrich.save_extraction(
+        db, article_id=1, extraction=enrich.Extraction(tags=[], entities=[]), now=now
+    )
+
+    provider = FakeCompletionProvider('{"tags": ["丁"], "entities": []}')
+    result = await enrich.enrich_pending(
+        db,
+        config=cfg,
+        service=FakeService(cfg, provider),
+        now=now,
+        limit=10,
+    )
+
+    assert result.processed == 1
+    assert len(provider.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_tagging_disabled_makes_no_calls(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """关掉开关后管线连 service 都不该构造。"""
+    await login_admin(client)
+    seed_articles(client, ["一篇"])
+    await enable_ai(client, embedding=MODEL, tagging=False)
+
+    def fail_service_for(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("关闭标签后不该构造 AI 服务")
+
+    monkeypatch.setattr(search_pipeline, "service_for", fail_service_for)
+    monkeypatch.setattr(
+        ai_config, "build_provider", lambda cfg, *, feature, client=None: FakeEmbeddingProvider()
+    )
+
+    pipe = search_pipeline.Pipeline(db_of(client), box_of(client), clock=clock_of(client))
+    result = await pipe.run_once()
+
+    assert result.enriched == 0
+
+
+@pytest.mark.asyncio
+async def test_ai_config_roundtrips_tagging_limits(client: httpx.AsyncClient) -> None:
+    """三项限速必须能存进库、读回来，前端才有值可显示。"""
+    await login_admin(client)
+    response = await client.put(
+        "/api/admin/ai/config",
+        json={
+            "tagging_enabled": True,
+            "tagging_interval_minutes": 15,
+            "tagging_max_per_run": 5,
+            "tagging_daily_limit": 120,
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["tagging_interval_minutes"] == 15
+    assert body["tagging_max_per_run"] == 5
+    assert body["tagging_daily_limit"] == 120
+
+    again = (await client.get("/api/admin/ai/config")).json()
+    assert again["tagging_interval_minutes"] == 15
+    assert again["tagging_daily_limit"] == 120
+
+
+@pytest.mark.asyncio
+async def test_config_response_reports_pending_count(client: httpx.AsyncClient) -> None:
+    """设置页要能显示积压，`tagging_pending` 得是真数。"""
+    await login_admin(client)
+    seed_articles(client, ["甲", "乙", "丙"])
+
+    body = (await client.get("/api/admin/ai/config")).json()
+    assert body["tagging_pending"] == 3
+
+
+@pytest.mark.asyncio
+async def test_default_tagging_limits_are_conservative(client: httpx.AsyncClient) -> None:
+    """默认值必须是限速的：每天几千篇全打标签是这次要解决的问题。"""
+    await login_admin(client)
+    body = (await client.get("/api/admin/ai/config")).json()
+    assert body["tagging_interval_minutes"] == ai_config.DEFAULT_TAGGING_INTERVAL_MINUTES
+    assert body["tagging_max_per_run"] == ai_config.DEFAULT_TAGGING_MAX_PER_RUN
+    assert body["tagging_daily_limit"] == 0
 
 
 # ---- 标签筛选 ----

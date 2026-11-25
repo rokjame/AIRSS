@@ -16,6 +16,7 @@ from airss.ai.crypto import SecretBox, mask_secret
 from airss.ai.types import ProviderError
 from airss.auth.http import AdminUser
 from airss.kb import search as kb_search
+from airss.search import enrich
 from airss.search import index as search_index
 from airss.search import vectors as search_vectors
 from airss.store.clock import Clock
@@ -48,6 +49,9 @@ class AiConfigPayload(BaseModel):
     target_language: str = ""
     monthly_budget_micros: int | None = None
     tagging_enabled: bool | None = None
+    tagging_interval_minutes: int | None = None
+    tagging_max_per_run: int | None = None
+    tagging_daily_limit: int | None = None
 
 
 class AiConfigResponse(BaseModel):
@@ -60,6 +64,10 @@ class AiConfigResponse(BaseModel):
     target_language: str
     monthly_budget_micros: int
     tagging_enabled: bool
+    tagging_interval_minutes: int
+    tagging_max_per_run: int
+    tagging_daily_limit: int
+    tagging_pending: int
     configured: bool
     supports_embeddings: bool
 
@@ -103,7 +111,7 @@ def _ctx(request: Request) -> tuple[Database, Clock, SecretBox]:
     return request.app.state.db, request.app.state.clock, request.app.state.secret_box
 
 
-def _to_response(cfg: ai_config.AiConfig) -> AiConfigResponse:
+def _to_response(cfg: ai_config.AiConfig, *, tagging_pending: int = 0) -> AiConfigResponse:
     # 直接用对象而不是 public_dict：那里返回 dict[str, object]，
     # 取出来每个字段都要再断言一次类型
     return AiConfigResponse(
@@ -116,6 +124,10 @@ def _to_response(cfg: ai_config.AiConfig) -> AiConfigResponse:
         target_language=cfg.target_language,
         monthly_budget_micros=cfg.monthly_budget_micros,
         tagging_enabled=cfg.tagging_enabled,
+        tagging_interval_minutes=cfg.tagging_interval_minutes,
+        tagging_max_per_run=cfg.tagging_max_per_run,
+        tagging_daily_limit=cfg.tagging_daily_limit,
+        tagging_pending=tagging_pending,
         configured=cfg.configured,
         supports_embeddings=cfg.supports_embeddings,
     )
@@ -124,7 +136,9 @@ def _to_response(cfg: ai_config.AiConfig) -> AiConfigResponse:
 @router.get("/config")
 async def get_config(request: Request, admin: AdminUser) -> AiConfigResponse:
     db, _, box = _ctx(request)
-    return _to_response(await ai_config.load(db, box))
+    cfg = await ai_config.load(db, box)
+    # 积压量给设置页显示"按当前速度还要跑多久"，省得用户自己去翻库
+    return _to_response(cfg, tagging_pending=await enrich.count_pending(db))
 
 
 @router.put("/config")
@@ -173,7 +187,7 @@ async def put_config(
         log.info("目标语言改为 %s，清空 %d 条旧标题译文", updated.target_language, reset)
 
     log.info("AI 配置已更新（provider=%s, configured=%s）", updated.provider, updated.configured)
-    return _to_response(updated)
+    return _to_response(updated, tagging_pending=await enrich.count_pending(db))
 
 
 @router.post("/test")

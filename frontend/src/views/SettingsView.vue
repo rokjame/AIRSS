@@ -399,6 +399,10 @@ const aiForm = ref<AiAdminConfig>({
   target_language: '简体中文',
   monthly_budget_micros: 10_000_000,
   tagging_enabled: false,
+  tagging_interval_minutes: 60,
+  tagging_max_per_run: 20,
+  tagging_daily_limit: 0,
+  tagging_pending: 0,
   configured: false,
   supports_embeddings: false,
 })
@@ -424,6 +428,22 @@ function filterModelOption(input: string, option: { value?: unknown }): boolean 
     .toLowerCase()
     .includes(input.trim().toLowerCase())
 }
+
+/**
+ * 按当前设置算一天最多能抽多少篇，给「标签抽取频率与用量」做一句说明。
+ *
+ * 间隔为 0 表示每轮巡检都跑（30 秒一轮），理论上一天 2880 轮，
+ * 但一轮几十秒且每轮的篇数有上限，所以这里取一个保守折算：
+ * 只有填了间隔才按「1440 / 间隔 × 每轮篇数」估算，间隔为 0 就只报每轮篇数。
+ */
+const taggingDailyEstimate = computed(() => {
+  const interval = Math.max(0, aiForm.value.tagging_interval_minutes || 0)
+  const perRun = Math.max(0, aiForm.value.tagging_max_per_run || 20)
+  const daily = Math.max(0, aiForm.value.tagging_daily_limit || 0)
+  const byInterval = interval > 0 ? Math.floor(1440 / interval) * perRun : perRun
+  const estimate = daily > 0 ? Math.min(byInterval, daily) : byInterval
+  return estimate.toLocaleString('en-US')
+})
 
 interface AiPreset {
   name: string
@@ -543,6 +563,9 @@ async function handleSaveAiConfig() {
       target_language: aiForm.value.target_language,
       monthly_budget_micros: aiForm.value.monthly_budget_micros,
       tagging_enabled: aiForm.value.tagging_enabled,
+      tagging_interval_minutes: aiForm.value.tagging_interval_minutes,
+      tagging_max_per_run: aiForm.value.tagging_max_per_run,
+      tagging_daily_limit: aiForm.value.tagging_daily_limit,
     }
     if (clearApiKeyFlag.value) {
       payload.clear_api_key = true
@@ -2037,7 +2060,70 @@ onMounted(() => {
                       <div class="text-xs font-semibold text-[var(--text-primary)]">自动抽取文章主题标签</div>
                       <div class="text-[11px] text-[var(--text-muted)] mt-0.5">利用轻量模型抽取 2~4 个语义关键词</div>
                     </div>
-                    <a-switch v-model:checked="aiForm.tagging_enabled" />
+                    <a-switch v-model:checked="aiForm.tagging_enabled" data-testid="switch-tagging" />
+                  </div>
+                </div>
+
+                <!-- 标签抽取的油门。每篇都是一次完整对话请求，一天几千篇全打一遍不划算，
+                     所以默认按小时限量；关闭开关后下面三项不再生效。 -->
+                <div
+                  class="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-sunken)] p-4 space-y-3.5"
+                  :class="aiForm.tagging_enabled ? '' : 'opacity-55'"
+                >
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="text-xs font-semibold text-[var(--text-primary)]">标签抽取频率与用量</div>
+                    <div class="text-[11px] text-[var(--text-muted)]">
+                      当前积压 <span class="font-bold text-[var(--text-primary)]">{{ aiForm.tagging_pending }}</span> 篇待抽取
+                    </div>
+                  </div>
+
+                  <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <label class="block">
+                      <span class="text-[11px] font-medium text-[var(--text-secondary)]">间隔（分钟）</span>
+                      <a-input-number
+                        v-model:value="aiForm.tagging_interval_minutes"
+                        :min="0"
+                        :step="10"
+                        class="w-full mt-1"
+                        size="middle"
+                        :disabled="!aiForm.tagging_enabled"
+                      />
+                      <span class="block text-[10px] text-[var(--text-muted)] mt-1">两次抽取之间至少隔多久，0 = 每轮都跑</span>
+                    </label>
+
+                    <label class="block">
+                      <span class="text-[11px] font-medium text-[var(--text-secondary)]">每轮最多篇数</span>
+                      <a-input-number
+                        v-model:value="aiForm.tagging_max_per_run"
+                        :min="0"
+                        :step="10"
+                        class="w-full mt-1"
+                        size="middle"
+                        :disabled="!aiForm.tagging_enabled"
+                      />
+                      <span class="block text-[10px] text-[var(--text-muted)] mt-1">一轮里最多花几次请求，0 = 用默认 20 篇</span>
+                    </label>
+
+                    <label class="block">
+                      <span class="text-[11px] font-medium text-[var(--text-secondary)]">每日上限（篇）</span>
+                      <a-input-number
+                        v-model:value="aiForm.tagging_daily_limit"
+                        :min="0"
+                        :step="50"
+                        class="w-full mt-1"
+                        size="middle"
+                        :disabled="!aiForm.tagging_enabled"
+                      />
+                      <span class="block text-[10px] text-[var(--text-muted)] mt-1">24 小时内最多抽多少篇，0 = 不限</span>
+                    </label>
+                  </div>
+
+                  <div class="text-[11px] text-[var(--text-muted)] leading-relaxed pt-1 border-t border-[var(--border-subtle)]">
+                    按当前设置，一天最多约
+                    <span class="font-semibold text-[var(--text-primary)]">
+                      {{ taggingDailyEstimate }}
+                    </span>
+                    篇。积压只会慢慢补，但新文章的标签不是刚需——不影响阅读。
                   </div>
                 </div>
 

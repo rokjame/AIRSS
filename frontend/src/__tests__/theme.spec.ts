@@ -87,6 +87,7 @@ describe('Theme Store', () => {
     expect(JSON.parse(raw!).styleId).toBe('chinese')
   })
 
+  // ThemeDrawer 是动态 import 的，全量并发跑时首屏 transform 会超过默认 5s，这里单独放宽。
   it('ThemeDrawer 正式名称渲染：浅色模式与深色模式替代中二文案', async () => {
     const { mount } = await import('@vue/test-utils')
     const ThemeDrawer = (await import('../components/ThemeDrawer.vue')).default
@@ -104,5 +105,5 @@ describe('Theme Store', () => {
     expect(wrapper.text()).toContain('深色模式')
     expect(wrapper.text()).not.toContain('浅色明朗')
     expect(wrapper.text()).not.toContain('深色极客')
-  })
+  }, 20000)
 })

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -38,6 +39,8 @@ log = logging.getLogger(__name__)
 # 一轮里每类任务的上限。抓取是并发的，一次可能进来几百篇；
 # 分轮处理让请求间隙里的抓取不被长时间饿着。
 EMBED_LIMIT = 16
+# 标签抽取的兜底上限。正常走设置项里的 `tagging_max_per_run`，
+# 这里只在配置里填 0（未设置）时生效。
 ENRICH_LIMIT = 20
 TITLE_LIMIT = titles.TITLE_BATCH_LIMIT
 
@@ -62,6 +65,10 @@ class Pipeline:
         self.box = box
         self.clock = clock
         self._lock = asyncio.Lock()
+        # 上次真正跑标签抽取的单调时间。巡检每 30 秒来一次，但一次完整抽取
+        # 要几十秒到几分钟，而且每篇都是一笔钱——所以按设置项里的间隔节流，
+        # 而不是每轮都抓一批。0 表示本进程还没跑过，首轮立即执行。
+        self._last_enrich = 0.0
 
     async def run_once(self) -> PipelineResult:
         if self._lock.locked():
@@ -103,10 +110,18 @@ class Pipeline:
     async def _enrich(self, cfg: ai_config.AiConfig, now: datetime) -> tuple[int, str]:
         if not cfg.tagging_enabled:
             return 0, ""
+        # 节流：间隔没到就跳过。判断放在取配置之后、发请求之前，
+        # 这样管理员改完间隔下次巡检就生效，不用重启进程。
+        interval = max(0, cfg.tagging_interval_minutes) * 60.0
+        if interval > 0 and self._last_enrich:
+            elapsed = time.monotonic() - self._last_enrich
+            if elapsed < interval:
+                return 0, ""
+        limit = cfg.tagging_max_per_run or ENRICH_LIMIT
         try:
             service = await service_for(self.db, self.box, now=now, config=cfg)
             result = await enrich.enrich_pending(
-                self.db, config=cfg, service=service, now=now, limit=ENRICH_LIMIT
+                self.db, config=cfg, service=service, now=now, limit=limit
             )
         except AiError as exc:
             log.info("内容增强暂停：%s", exc)
@@ -114,6 +129,9 @@ class Pipeline:
         except Exception:  # noqa: BLE001
             log.exception("内容增强失败")
             return 0, ""
+        # 只有真跑过才更新节流时间：连续失败时下一轮该立刻重试，
+        # 而不是被自己的间隔挡住、让积压一直挂着。
+        self._last_enrich = time.monotonic()
         if result.processed:
             log.info("抽取标签实体 %d 篇（失败 %d）", result.processed, result.failed)
         return result.processed, result.reason
