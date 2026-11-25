@@ -158,6 +158,21 @@ KB_QA = Prompt(
     ),
 )
 
+BATCH_QA = Prompt(
+    version="batch-qa-v1",
+    system=(
+        SYSTEM_BASE
+        + " 你正在对用户订阅源中的多篇文章进行跨篇分析与问答。"
+        + "文章按编号给出，编号形如 [1]、[2]，每篇附有标题与正文/摘要节选。"
+        + "引用某篇文章的观点或数据时，必须在句末标出对应文章编号，例如「原文表述」[2]。"
+        + "只能引用给出的编号，不要编造编号或补充未出现在资料中的事实。"
+    ),
+    user_template=(
+        "共 {count} 篇待分析文章：\n\n{context}\n\n"
+        "对话历史：\n{history}\n\n用户问题：{question}"
+    ),
+)
+
 
 def summary_prompt(detailed: bool) -> Prompt:
     return SUMMARY_DETAILED if detailed else SUMMARY_SHORT
@@ -165,6 +180,7 @@ def summary_prompt(detailed: bool) -> Prompt:
 
 __all__ = [
     "ARTICLE_QA",
+    "BATCH_QA",
     "BATCH_REDUCE",
     "KB_QA",
     "READING_REPORT",

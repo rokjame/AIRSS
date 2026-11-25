@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator, Awaitable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 from airss.ai import cache as ai_cache
@@ -127,10 +127,22 @@ class AiService:
                 "本实例还没有配置 AI 服务。请管理员在设置里填写服务地址与模型名称。"
             )
 
-    def provider_for(self, feature: str) -> Provider:
+    def resolve_model(self, feature: str, *, model: str = "") -> tuple[AiConfig, str]:
+        """解析本次调用实际使用的配置与模型名；允许按请求临时切换模型。"""
+        override = model.strip()
+        if override:
+            if len(override) > 128 or any(ch.isspace() for ch in override):
+                raise ValueError("模型名称格式无效")
+            models = replace(self.config.models, default=override, chat=override)
+            return replace(self.config, models=models), override
+        resolved = self.config.models.for_feature(feature) or self.config.models.default
+        return self.config, resolved
+
+    def provider_for(self, feature: str, *, model: str = "") -> Provider:
         if self._provider is not None:
             return self._provider
-        return build_provider(self.config, feature=feature)
+        cfg, _ = self.resolve_model(feature, model=model)
+        return build_provider(cfg, feature=feature)
 
     # ---- 核心路径 ----
 
@@ -144,6 +156,7 @@ class AiService:
         max_tokens: int = DEFAULT_MAX_TOKENS,
         use_cache: bool = True,
         lang: str = "",
+        model: str = "",
     ) -> AiResult:
         """跑一次非流式调用。
 
@@ -152,13 +165,13 @@ class AiService:
         """
         self.require_configured()
 
-        model = self.config.models.for_feature(feature) or self.config.models.default
+        _, resolved_model = self.resolve_model(feature, model=model)
         key = ""
         if use_cache and cache_content is not None:
             key = ai_cache.cache_key(
                 content_hash_value=ai_cache.content_hash(cache_content),
                 feature=feature,
-                model=model,
+                model=resolved_model,
                 prompt_version=prompt.version,
                 # 目标语言必须进缓存键：同一段正文译成中英文是两份结果。
                 # 优先用调用方给的（这次请求的目标语言），否则退回配置里的。
@@ -171,7 +184,7 @@ class AiService:
                 if isinstance(text, str) and text:
                     return AiResult(
                         text=text,
-                        model=str(model_used or model),
+                        model=str(model_used or resolved_model),
                         usage=Usage(),
                         cached=True,
                     )
@@ -186,10 +199,10 @@ class AiService:
             feature=feature,
             limit_micros=self.config.monthly_budget_micros,
             now=self.now,
-            model=model,
+            model=resolved_model,
         )
 
-        provider = self.provider_for(feature)
+        provider = self.provider_for(feature, model=model)
         completion = await provider.complete(messages, max_tokens=max_tokens)
         await ai_usage.record(
             self.db,
@@ -227,6 +240,7 @@ class AiService:
         prompt: Prompt,
         values: dict[str, str],
         max_tokens: int = DEFAULT_MAX_TOKENS,
+        model: str = "",
     ) -> AsyncIterator[str]:
         """流式生成，只吐文本片段。
 
@@ -241,20 +255,20 @@ class AiService:
         """
         self.require_configured()
 
-        model = self.config.models.for_feature(feature) or self.config.models.default
+        _, resolved_model = self.resolve_model(feature, model=model)
         await ai_usage.check_budget(
             self.db,
             feature=feature,
             limit_micros=self.config.monthly_budget_micros,
             now=self.now,
-            model=model,
+            model=resolved_model,
         )
 
         messages = [
             Message(role="system", content=prompt.system),
             Message(role="user", content=prompt.render(**values)),
         ]
-        provider = self.provider_for(feature)
+        provider = self.provider_for(feature, model=model)
 
         parts: list[str] = []
         usage: Usage | None = None
@@ -283,12 +297,12 @@ class AiService:
             )
             if finished:
                 await ai_usage.record(
-                    self.db, feature=feature, model=model, usage=effective, now=self.now
+                    self.db, feature=feature, model=resolved_model, usage=effective, now=self.now
                 )
             else:
                 _fire_and_forget(
                     ai_usage.record(
-                        self.db, feature=feature, model=model, usage=effective, now=self.now
+                        self.db, feature=feature, model=resolved_model, usage=effective, now=self.now
                     )
                 )
 

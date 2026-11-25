@@ -21,11 +21,15 @@ from collections.abc import AsyncIterator
 import httpx
 
 from airss.ai.types import (
+    MODELS_TIMEOUT,
+    PROBE_TIMEOUT,
+    REQUEST_TIMEOUT,
     Chunk,
     Completion,
     Message,
     ProviderError,
     Usage,
+    create_http_client,
     parse_model_names,
 )
 
@@ -38,7 +42,7 @@ ANTHROPIC_VERSION = "2023-06-01"
 DEFAULT_MAX_TOKENS = 4096
 # 连通性测试的预算。新版 Claude 会先产出思考片段，5 个 token 留不下正文。
 CHECK_MAX_TOKENS = 512
-TIMEOUT = 120.0
+TIMEOUT = REQUEST_TIMEOUT
 
 
 class AnthropicProvider:
@@ -96,15 +100,23 @@ class AnthropicProvider:
             payload["system"] = "\n\n".join(system_parts)
         return payload
 
-    async def _client_or_new(self) -> tuple[httpx.AsyncClient, bool]:
+    async def _client_or_new(
+        self, *, timeout: float | httpx.Timeout = TIMEOUT
+    ) -> tuple[httpx.AsyncClient, bool]:
         if self._client is not None:
             return self._client, False
-        return httpx.AsyncClient(timeout=TIMEOUT), True
+        return create_http_client(self.base_url, timeout=timeout), True
 
-    async def complete(
-        self, messages: list[Message], *, max_tokens: int | None = None, temperature: float = 0.3
+    async def _complete(
+        self,
+        messages: list[Message],
+        *,
+        max_tokens: int | None = None,
+        temperature: float = 0.3,
+        timeout: float | httpx.Timeout = TIMEOUT,
+        timeout_message: str = "AI 服务响应超时",
     ) -> Completion:
-        client, owned = await self._client_or_new()
+        client, owned = await self._client_or_new(timeout=timeout)
         try:
             response = await client.post(
                 f"{self.base_url}{MESSAGES_PATH}",
@@ -116,7 +128,7 @@ class AnthropicProvider:
             _raise_for_status(response)
             data = _as_dict(response)
         except httpx.TimeoutException:
-            raise ProviderError("AI 服务响应超时") from None
+            raise ProviderError(timeout_message) from None
         except httpx.HTTPError as exc:
             raise ProviderError(f"无法连接 AI 服务：{exc}") from None
         finally:
@@ -129,6 +141,11 @@ class AnthropicProvider:
             usage=_usage_of(data),
             raw=data,
         )
+
+    async def complete(
+        self, messages: list[Message], *, max_tokens: int | None = None, temperature: float = 0.3
+    ) -> Completion:
+        return await self._complete(messages, max_tokens=max_tokens, temperature=temperature)
 
     async def stream(
         self, messages: list[Message], *, max_tokens: int | None = None, temperature: float = 0.3
@@ -206,13 +223,16 @@ class AnthropicProvider:
     async def check(self) -> str:
         # 预算给足：新版 Claude 也会先产出思考片段，5 个 token 可能一个
         # 字符都留不下来，测试会误报成"模型不可用"。
-        result = await self.complete(
-            [Message(role="user", content="说\"ok\"")], max_tokens=CHECK_MAX_TOKENS
+        result = await self._complete(
+            [Message(role="user", content="说\"ok\"")],
+            max_tokens=CHECK_MAX_TOKENS,
+            timeout=PROBE_TIMEOUT,
+            timeout_message="AI 服务连通性测试超时，请检查网关响应或模型是否可用",
         )
         return result.model
 
     async def list_models(self) -> list[str]:
-        client, owned = await self._client_or_new()
+        client, owned = await self._client_or_new(timeout=MODELS_TIMEOUT)
         try:
             response = await client.get(f"{self.base_url}{MODELS_PATH}", headers=self._headers())
             if response.status_code == 404:
@@ -223,7 +243,7 @@ class AnthropicProvider:
                 )
             data = response.json()
         except httpx.TimeoutException:
-            raise ProviderError("AI 服务响应超时") from None
+            raise ProviderError("获取模型清单响应超时，请检查网关状态或手工填写模型名称") from None
         except httpx.HTTPError as exc:
             raise ProviderError(f"无法连接 AI 服务：{exc}") from None
         except ValueError:

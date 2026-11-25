@@ -6,9 +6,49 @@
 
 from __future__ import annotations
 
+import ipaddress
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
+from urllib.parse import urlparse
+
+import httpx
+
+REQUEST_TIMEOUT = 120.0
+# 连通性测试与模型列表属于配置探测，遇到挂起网关应快速失败而非阻塞两分钟。
+PROBE_TIMEOUT = httpx.Timeout(20.0, connect=5.0)
+MODELS_TIMEOUT = httpx.Timeout(12.0, connect=5.0)
+
+
+def is_loopback_url(url: str) -> bool:
+    """判断地址是否指向本机回环（localhost / 127.0.0.0/8 / ::1）。
+
+    访问本机网关（如 Ollama / LM Studio / SeekSwitch）时若走环境变量代理，
+    请求常被代理拦截或挂死；识别回环地址以显式禁用系统代理继承。
+    """
+    raw = url.strip()
+    if not raw:
+        return False
+    parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def create_http_client(
+    base_url: str, *, timeout: float | httpx.Timeout = REQUEST_TIMEOUT
+) -> httpx.AsyncClient:
+    """构造上游 HTTP 客户端；对回环地址禁用环境代理以避免本地网关被代理劫持。"""
+    return httpx.AsyncClient(
+        timeout=timeout,
+        trust_env=not is_loopback_url(base_url),
+    )
 
 Role = Literal["system", "user", "assistant"]
 
@@ -150,6 +190,9 @@ __all__ = [
     "FEATURE_TAGGING",
     "FEATURE_TRANSLATE",
     "FEATURES",
+    "MODELS_TIMEOUT",
+    "PROBE_TIMEOUT",
+    "REQUEST_TIMEOUT",
     "AiError",
     "Chunk",
     "Completion",
@@ -158,6 +201,8 @@ __all__ = [
     "ProviderError",
     "Role",
     "Usage",
+    "create_http_client",
     "estimate_tokens",
+    "is_loopback_url",
     "parse_model_names",
 ]

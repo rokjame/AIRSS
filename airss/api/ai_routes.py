@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Request, status
@@ -81,9 +82,14 @@ class TestResponse(BaseModel):
 class ModelsPayload(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    provider: str = ""
-    base_url: str = ""
-    api_key: str = ""
+    provider: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+    clear_api_key: bool = False
+
+
+class TestPayload(ModelsPayload):
+    model: str | None = None
 
 
 class ModelsResponse(BaseModel):
@@ -190,15 +196,47 @@ async def put_config(
     return _to_response(updated, tagging_pending=await enrich.count_pending(db))
 
 
+def _resolve_probe_config(
+    cfg: ai_config.AiConfig, payload: ModelsPayload | None
+) -> ai_config.AiConfig:
+    """将表单里未保存的字段叠加到已存配置上，用于模型列表获取与连通性测试。"""
+    if payload is None:
+        return cfg
+
+    raw_provider = payload.provider.strip() if payload.provider is not None else ""
+    provider = raw_provider if raw_provider in ai_config.PROVIDERS else cfg.provider
+    base_url = payload.base_url.strip() if payload.base_url is not None else cfg.base_url
+
+    if payload.clear_api_key:
+        api_key = ""
+    else:
+        # 空密钥沿用库里的；传掩码说明前端没改，同样用库里的真钥
+        raw_key = (payload.api_key or "").strip()
+        api_key = cfg.api_key if (not raw_key or "*" in raw_key) else raw_key
+
+    models = cfg.models
+    if isinstance(payload, TestPayload) and payload.model is not None:
+        models = replace(cfg.models, default=payload.model.strip())
+
+    return ai_config.AiConfig(
+        provider=provider,
+        base_url=base_url,
+        api_key=api_key,
+        models=models,
+    )
+
+
 @router.post("/test")
-async def test_config(request: Request, admin: AdminUser) -> TestResponse:
+async def test_config(
+    request: Request, admin: AdminUser, payload: TestPayload | None = None
+) -> TestResponse:
     """连通性测试。失败返回 200 + ok=false：
 
     这是"检查配置"而不是"执行操作"，4xx/5xx 会让前端把结果当请求错误处理，
-    拿不到我们要展示的具体原因。
+    拿不到我们要展示的具体原因。支持传入未保存的表单参数即时验证。
     """
     db, clock, box = _ctx(request)
-    cfg = await ai_config.load(db, box)
+    cfg = _resolve_probe_config(await ai_config.load(db, box), payload)
     if not cfg.configured:
         return TestResponse(ok=False, message="还没有填写服务地址与模型名称")
 
@@ -229,31 +267,15 @@ async def list_models(
     """拉上游模型清单，给设置页的模型下拉用。
 
     允许传未保存的表单值：管理员改完地址想先看一眼有哪些模型，
-    这时还没点保存，库里仍是旧配置。三项都为空才回落到已存配置。
+    这时还没点保存，库里仍是旧配置。未传的字段回落到已存配置。
     """
     db, _, box = _ctx(request)
-    cfg = await ai_config.load(db, box)
+    probe_cfg = _resolve_probe_config(await ai_config.load(db, box), payload)
 
-    provider = payload.provider.strip() or cfg.provider
-    if provider not in ai_config.PROVIDERS:
-        provider = cfg.provider
-    base_url = payload.base_url.strip() or cfg.base_url
-    # 空密钥沿用库里的；传掩码说明前端没改，同样用库里的真钥
-    api_key = payload.api_key.strip()
-    if not api_key or "*" in api_key:
-        api_key = cfg.api_key
-
-    if not base_url:
+    if not probe_cfg.base_url:
         return ModelsResponse(ok=False, message="请先填写 API 接口服务地址")
 
-    probe = ai_config.build_provider(
-        ai_config.AiConfig(
-            provider=provider,
-            base_url=base_url,
-            api_key=api_key,
-            models=cfg.models,
-        )
-    )
+    probe = ai_config.build_provider(probe_cfg)
     try:
         models = await probe.list_models()  # type: ignore[attr-defined]
     except ProviderError as exc:

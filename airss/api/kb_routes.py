@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timezone
 
@@ -21,9 +22,11 @@ from airss.ai import service as ai_service
 from airss.ai.citations import cited_indices
 from airss.ai.crypto import SecretBox
 from airss.ai.prompts import KB_QA
+from airss.ai.skills import apply_skill_prompt, get_skill
 from airss.ai.types import FEATURE_CHAT, FEATURE_EMBEDDING, ProviderError
 from airss.ai.usage import BudgetExceeded
 from airss.api.embeddings import embedding_setup, query_vector
+from airss.api.sse import error_event, named_event, stream_response
 from airss.auth.http import CurrentUser
 from airss.kb import chunk as kb_chunk
 from airss.kb import search as kb_search
@@ -125,6 +128,8 @@ class AskRequest(BaseModel):
     question: str = ""
     history: list[dict[str, str]] = []
     limit: int = kb_search.DEFAULT_TOP_K
+    skill: str = ""
+    model: str = ""
 
 
 class AskResponse(BaseModel):
@@ -398,6 +403,25 @@ async def search_knowledge(
     )
 
 
+def _build_kb_citations(
+    answer: str, hits: list[kb_search.ChunkHit]
+) -> list[CitationItem]:
+    by_index = {index + 1: hit for index, hit in enumerate(hits)}
+    return [
+        CitationItem(
+            index=index,
+            document_id=hit.document_id,
+            document_title=hit.document_title,
+            article_id=hit.article_id,
+            chunk_id=hit.chunk_id,
+            seq=hit.seq,
+            text=hit.text,
+        )
+        for index in cited_indices(answer)
+        if (hit := by_index.get(index)) is not None
+    ]
+
+
 @router.post("/ask")
 async def ask_knowledge(request: Request, payload: AskRequest, user: CurrentUser) -> AskResponse:
     """跨文档问答。检索 → 拼上下文 → 生成，回答带可跳转的引用。"""
@@ -434,38 +458,119 @@ async def ask_knowledge(request: Request, payload: AskRequest, user: CurrentUser
     if not service.configured:
         return AskResponse(enabled=False, reason=NOT_CONFIGURED)
 
+    try:
+        _, resolved_model = service.resolve_model(FEATURE_CHAT, model=payload.model)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+
     context = kb_search.context_for(hits)
+    prompt = apply_skill_prompt(KB_QA, payload.skill)
     try:
         result = await service.run(
             feature=FEATURE_CHAT,
-            prompt=KB_QA,
+            prompt=prompt,
             values={
                 "context": context,
                 "history": _render_history(payload.history),
                 "question": question,
             },
             cache_content=None,
+            model=payload.model,
         )
     except (BudgetExceeded, ProviderError) as exc:
         return AskResponse(enabled=True, reason=str(exc))
 
-    by_index = {index + 1: hit for index, hit in enumerate(hits)}
-    citations = [
-        CitationItem(
-            index=index,
-            document_id=hit.document_id,
-            document_title=hit.document_title,
-            article_id=hit.article_id,
-            chunk_id=hit.chunk_id,
-            seq=hit.seq,
-            text=hit.text,
-        )
-        for index in cited_indices(result.text)
-        if (hit := by_index.get(index)) is not None
-    ]
     return AskResponse(
-        enabled=True, answer=result.text, model=result.model, citations=citations
+        enabled=True,
+        answer=result.text,
+        model=result.model or resolved_model,
+        citations=_build_kb_citations(result.text, hits),
     )
+
+
+@router.post("/ask/stream")
+async def ask_knowledge_stream(
+    request: Request, payload: AskRequest, user: CurrentUser
+):
+    """知识库流式问答：先向量检索，再流式输出 Markdown 回答并附带来源引用。"""
+    db, clock, box = _ctx(request)
+
+    question = payload.question.strip()
+    if not question:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="请先输入问题")
+
+    cfg, provider = await embedding_setup(db, box)
+    if provider is None:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=NOT_CONFIGURED)
+
+    service = await _service(db, clock, box)
+    if not service.configured:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="本实例还没有配置 AI 对话模型，请先在设置中完善。",
+        )
+
+    try:
+        _, resolved_model = service.resolve_model(FEATURE_CHAT, model=payload.model)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+
+    skill_spec = get_skill(payload.skill)
+    prompt = apply_skill_prompt(KB_QA, payload.skill)
+
+    async def generate():
+        yield named_event(
+            json.dumps(
+                {"model": resolved_model, "skill": skill_spec.id if skill_spec else ""},
+                ensure_ascii=False,
+            ),
+            "meta",
+        )
+        try:
+            vector = await query_vector(provider, question)
+        except ProviderError as exc:
+            yield error_event(str(exc))
+            return
+
+        hits = await kb_search.search_chunks(
+            db,
+            user_id=user.id,
+            query_embedding=vector,
+            model=cfg.models.for_feature(FEATURE_EMBEDDING),
+            limit=payload.limit,
+        )
+        if not hits:
+            yield "知识库里没有找到与这个问题相关的内容。可以先上传相关资料，或换一种问法。"
+            return
+
+        context = kb_search.context_for(hits)
+        answer: list[str] = []
+        try:
+            async for piece in service.stream(
+                feature=FEATURE_CHAT,
+                prompt=prompt,
+                values={
+                    "context": context,
+                    "history": _render_history(payload.history),
+                    "question": question,
+                },
+                model=payload.model,
+            ):
+                answer.append(piece)
+                yield piece
+        except (BudgetExceeded, ProviderError) as exc:
+            yield error_event(str(exc))
+            return
+        except Exception:  # noqa: BLE001
+            log.exception("知识库流式问答失败")
+            yield error_event("回答时出错，请稍后重试")
+            return
+
+        citations = [item.model_dump() for item in _build_kb_citations("".join(answer), hits)]
+        if citations:
+            yield named_event(json.dumps({"citations": citations}, ensure_ascii=False), "citations")
+
+    return stream_response(generate())
 
 
 def _render_history(history: list[dict[str, str]]) -> str:

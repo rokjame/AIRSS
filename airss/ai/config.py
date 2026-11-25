@@ -100,6 +100,22 @@ class AiConfig:
     def supports_embeddings(self) -> bool:
         return bool(self.models.embedding.strip()) and self.provider != PROVIDER_ANTHROPIC
 
+    @property
+    def available_chat_models(self) -> list[str]:
+        """按优先级返回去重后的非向量模型列表，供助手前端快速切换。"""
+        candidates = (
+            self.models.chat,
+            self.models.default,
+            self.models.summary,
+            self.models.translate,
+        )
+        seen: list[str] = []
+        for raw in candidates:
+            name = raw.strip()
+            if name and name not in seen:
+                seen.append(name)
+        return seen
+
     def public_dict(self) -> dict[str, object]:
         """给界面看的形态：密钥只给掩码。"""
         return {

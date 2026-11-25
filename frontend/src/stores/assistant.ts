@@ -2,16 +2,23 @@
  * AI 助手面板状态。
  *
  * 三上下文切换对应三种提问范围：当前文章、知识库、批量分析。
- * 切换时必须清空对话历史——上一篇文章的历史留在 prompt 里，
- * 模型会引用它，用户看到的就是"答非所问"。
+ * 全场景均走 SSE 流式输出，支持内置生产级 SKILL 手动切换与模型动态切换。
  */
 
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 
-import { api, ApiError, streamPost, type AiStatus, type KbAnswer } from '@/api'
+import {
+  api,
+  ApiError,
+  streamPost,
+  type AiSkill,
+  type AiStatus,
+  type StreamCitation,
+} from '@/api'
 
 export type AssistantContext = 'article' | 'kb' | 'batch'
+export type BatchAskFilter = 'unread' | 'all' | 'favorite'
 
 export interface CitationRef {
   index: number
@@ -29,6 +36,8 @@ export interface Turn {
   content: string
   citations: CitationRef[]
   streaming?: boolean
+  model?: string
+  skill?: string
 }
 
 export interface HighlightRequest {
@@ -37,10 +46,125 @@ export interface HighlightRequest {
   nonce: number
 }
 
+export interface BatchScopeInput {
+  scope?: string
+  feedId?: number | null
+  category?: string
+  articleIds?: number[]
+}
+
+const MODEL_STORAGE_KEY = 'airss.assistant.model'
+
+const FALLBACK_SKILLS: AiSkill[] = [
+  {
+    id: 'general_reading',
+    name: '通用精读',
+    category: 'general',
+    tagline: '适合日常资讯、专栏随笔与综合长文',
+    description: '先给核心结论，再梳理关键事实依据、结构脉络与信息边界。',
+    contexts: ['article', 'kb', 'batch'],
+    default_contexts: ['article'],
+    output_sections: ['核心结论', '关键要点', '信息边界'],
+    quick_prompts: [
+      '总结核心结论与关键依据',
+      '提取文中最值得关注的数据与事实',
+      '指出原文未交代的边界或后续关注点',
+    ],
+    version: 'skill-general-v1',
+  },
+  {
+    id: 'news_briefing',
+    name: '快讯与政策',
+    category: 'news',
+    tagline: '适合政策通告、监管动态与财经快电',
+    description: '直出发布主体、核心举措、量化目标表与未披露细则。',
+    contexts: ['article', 'batch', 'kb'],
+    default_contexts: [],
+    output_sections: ['发布主体', '核心举措', '量化目标表', '未披露事项'],
+    quick_prompts: [
+      '提取发布主体、核心举措与量化指标',
+      '整理政策/快讯中的时间节点与约束目标',
+      '列出该简报尚未披露的关键实施细则',
+    ],
+    version: 'skill-news-v1',
+  },
+  {
+    id: 'batch_intelligence',
+    name: '情报聚合',
+    category: 'batch',
+    tagline: '适合跨多篇订阅资讯的去重归并、趋势与信号提炼',
+    description: '按主线事件归并重复报道，输出跨文章共识/分歧与精读排序。',
+    contexts: ['batch', 'kb'],
+    default_contexts: ['batch'],
+    output_sections: ['主线事件归并', '共识与分歧', '信号与精读排序'],
+    quick_prompts: [
+      '归并这些文章中的重复事件并提炼核心主线',
+      '对比不同来源对同一议题的共识与分歧点',
+      '按信息增量挑出最值得优先精读的 3 篇文章',
+    ],
+    version: 'skill-batch-v1',
+  },
+  {
+    id: 'kb_evidence_audit',
+    name: '知识库循证',
+    category: 'kb',
+    tagline: '适合跨文档知识库问答、证据交叉印证与缺口审计',
+    description: '逐条对齐跨文档切片来源，核查冲突点并列出资料覆盖盲区。',
+    contexts: ['kb'],
+    default_contexts: ['kb'],
+    output_sections: ['循证结论', '交叉印证与冲突', '资料覆盖盲区'],
+    quick_prompts: [
+      '综合知识库文档给出带来源编号的完整解答',
+      '检查知识库内不同文档对同一概念是否有差异或补充',
+      '评估当前知识库还缺少哪类一手资料',
+    ],
+    version: 'skill-kb-v1',
+  },
+]
+
+function readSavedModel(): string {
+  try {
+    return localStorage.getItem(MODEL_STORAGE_KEY) || ''
+  } catch {
+    return ''
+  }
+}
+
+function saveModel(value: string): void {
+  try {
+    if (value) localStorage.setItem(MODEL_STORAGE_KEY, value)
+    else localStorage.removeItem(MODEL_STORAGE_KEY)
+  } catch {
+    // 忽略无痕模式或受限环境存储异常
+  }
+}
+
 export const useAssistantStore = defineStore('assistant', () => {
-  const status = ref<AiStatus>({ enabled: false, supports_embeddings: false, target_language: '' })
+  const status = ref<AiStatus>({
+    enabled: false,
+    supports_embeddings: false,
+    target_language: '',
+    chat_model: '',
+    configured_models: [],
+  })
   const context = ref<AssistantContext>('article')
   const articleId = ref<number | null>(null)
+
+  const skills = ref<AiSkill[]>(FALLBACK_SKILLS)
+  const defaultSkillByContext = ref<Record<string, string>>({
+    article: 'general_reading',
+    kb: 'kb_evidence_audit',
+    batch: 'batch_intelligence',
+  })
+  const selectedSkillId = ref<string>('general_reading')
+
+  const selectedModel = ref<string>(readSavedModel())
+  const gatewayModels = ref<string[]>([])
+  const modelsLoading = ref(false)
+  const modelsMessage = ref('')
+
+  const batchFilter = ref<BatchAskFilter>('unread')
+  const batchLimit = ref<number>(15)
 
   const turns = ref<Turn[]>([])
   const question = ref('')
@@ -51,6 +175,8 @@ export const useAssistantStore = defineStore('assistant', () => {
   const highlight = ref<HighlightRequest | null>(null)
   /** 知识库引用：AI 页监听它来展开对应文档并定位片段 */
   const kbFocus = ref<{ documentId: number; seq: number; nonce: number } | null>(null)
+  /** 批量分析引用：阅读页监听它打开对应文章 */
+  const articleFocus = ref<{ articleId: number; nonce: number } | null>(null)
   let citationNonce = 0
 
   let handle: { stop: () => void } | null = null
@@ -70,18 +196,102 @@ export const useAssistantStore = defineStore('assistant', () => {
     return '当前文章'
   })
 
+  const contextSkills = computed(() =>
+    skills.value.filter((item) => item.contexts.includes(context.value)),
+  )
+
+  const activeSkill = computed(
+    () =>
+      contextSkills.value.find((item) => item.id === selectedSkillId.value) ??
+      contextSkills.value[0] ??
+      skills.value[0]!,
+  )
+
+  const availableModels = computed(() => {
+    const merged: string[] = []
+    for (const candidate of [
+      selectedModel.value,
+      status.value.chat_model ?? '',
+      ...(status.value.configured_models ?? []),
+      ...gatewayModels.value,
+    ]) {
+      const cleaned = candidate.trim()
+      if (cleaned && !merged.includes(cleaned)) merged.push(cleaned)
+    }
+    return merged
+  })
+
+  const activeModel = computed(() => selectedModel.value.trim() || status.value.chat_model || '')
+
   async function loadStatus(): Promise<void> {
     try {
       status.value = await api.aiStatus()
     } catch (exc) {
       if (exc instanceof ApiError && exc.status === 401) return
-      status.value = { enabled: false, supports_embeddings: false, target_language: '' }
+      status.value = {
+        enabled: false,
+        supports_embeddings: false,
+        target_language: '',
+        chat_model: '',
+        configured_models: [],
+      }
+      return
     }
+    try {
+      const res = await api.aiSkills()
+      if (Array.isArray(res?.skills) && res.skills.length > 0) {
+        skills.value = res.skills
+        if (res.default_by_context) defaultSkillByContext.value = res.default_by_context
+        ensureCompatibleSkill(context.value)
+      }
+    } catch {
+      // 回落内置默认 SKILL 列表
+    }
+  }
+
+  async function loadModels(refresh = false): Promise<void> {
+    if (!status.value.enabled || modelsLoading.value) return
+    modelsLoading.value = true
+    modelsMessage.value = ''
+    try {
+      const res = await api.aiSwitchModels(refresh)
+      if (Array.isArray(res.gateway_models) && res.gateway_models.length > 0) {
+        gatewayModels.value = res.gateway_models
+      } else if (Array.isArray(res.models) && res.models.length > 0) {
+        gatewayModels.value = res.models
+      }
+      if (res.message) modelsMessage.value = res.message
+    } catch (exc) {
+      modelsMessage.value = exc instanceof ApiError ? exc.message : '获取模型列表失败'
+    } finally {
+      modelsLoading.value = false
+    }
+  }
+
+  function ensureCompatibleSkill(ctx: AssistantContext): void {
+    const allowed = skills.value.filter((item) => item.contexts.includes(ctx))
+    if (allowed.some((item) => item.id === selectedSkillId.value)) return
+    const preferred = defaultSkillByContext.value[ctx]
+    selectedSkillId.value =
+      allowed.find((item) => item.id === preferred)?.id ?? allowed[0]?.id ?? 'general_reading'
+  }
+
+  function setSkill(id: string): void {
+    if (skills.value.some((item) => item.id === id)) {
+      selectedSkillId.value = id
+    }
+  }
+
+  function setModel(name: string): void {
+    const cleaned = name.trim()
+    selectedModel.value = cleaned
+    saveModel(cleaned)
   }
 
   function setContext(next: AssistantContext): void {
     if (context.value === next) return
     context.value = next
+    ensureCompatibleSkill(next)
     // 换范围就换话题，沿用旧历史只会让回答夹带上一次的内容
     turns.value = []
     error.value = ''
@@ -101,12 +311,22 @@ export const useAssistantStore = defineStore('assistant', () => {
       .map((turn) => ({ role: turn.role, content: turn.content }))
   }
 
-  async function ask(): Promise<void> {
+  async function ask(batchOptions: BatchScopeInput = {}): Promise<void> {
     const text = question.value.trim()
     if (!text || busy.value) return
 
+    const skillId = activeSkill.value?.id ?? selectedSkillId.value
+    const modelOverride = selectedModel.value.trim()
+    const initialModel = modelOverride || status.value.chat_model || ''
     const userTurn: Turn = { role: 'user', content: text, citations: [] }
-    const assistantTurn: Turn = { role: 'assistant', content: '', citations: [], streaming: true }
+    const assistantTurn: Turn = {
+      role: 'assistant',
+      content: '',
+      citations: [],
+      streaming: true,
+      ...(initialModel ? { model: initialModel } : {}),
+      ...(activeSkill.value?.name ? { skill: activeSkill.value.name } : {}),
+    }
     const before = history()
     turns.value.push(userTurn, assistantTurn)
     question.value = ''
@@ -115,14 +335,70 @@ export const useAssistantStore = defineStore('assistant', () => {
 
     try {
       if (context.value === 'kb') {
-        const result: KbAnswer = await api.kbAsk(text, before)
-        applyKbAnswer(result, assistantTurn)
+        await runStreamAsk(
+          '/api/kb/ask/stream',
+          {
+            question: text,
+            history: before,
+            skill: skillId,
+            model: modelOverride,
+          },
+          assistantTurn,
+          (items) =>
+            items.map((item) => ({
+              index: item.index,
+              label: `${item.document_title || '文档'} · ${(item.seq ?? 0) + 1}`,
+              articleId: item.article_id ?? null,
+              documentId: item.document_id ?? null,
+              text: item.text,
+              ...(item.seq !== undefined ? { seq: item.seq } : {}),
+            })),
+        )
       } else if (context.value === 'article' && articleId.value != null) {
-        await askArticleStream(articleId.value, text, before, assistantTurn)
+        const currentArticleId = articleId.value
+        await runStreamAsk(
+          `/api/ai/articles/${currentArticleId}/ask/stream`,
+          {
+            question: text,
+            history: before,
+            skill: skillId,
+            model: modelOverride,
+          },
+          assistantTurn,
+          (items) =>
+            items.map((item) => ({
+              index: item.index,
+              label: `[${item.index}]`,
+              articleId: currentArticleId,
+              documentId: null,
+              text: item.text,
+            })),
+        )
       } else {
-        // 批量分析没有单篇上下文，走知识库式提问即可
-        const result = await api.kbAsk(text, before)
-        applyKbAnswer(result, assistantTurn)
+        await runStreamAsk(
+          '/api/ai/batch/ask/stream',
+          {
+            question: text,
+            history: before,
+            scope: batchOptions.scope ?? 'all',
+            feed_id: batchOptions.feedId ?? null,
+            category: batchOptions.category ?? '',
+            filter: batchFilter.value,
+            limit: batchLimit.value,
+            article_ids: batchOptions.articleIds?.length ? batchOptions.articleIds : undefined,
+            skill: skillId,
+            model: modelOverride,
+          },
+          assistantTurn,
+          (items) =>
+            items.map((item) => ({
+              index: item.index,
+              label: item.title ? `[${item.index}] ${item.title}` : `[${item.index}]`,
+              articleId: item.article_id ?? null,
+              documentId: null,
+              text: item.text,
+            })),
+        )
       }
     } catch (exc) {
       assistantTurn.streaming = false
@@ -137,17 +413,12 @@ export const useAssistantStore = defineStore('assistant', () => {
     }
   }
 
-  /**
-   * 单篇问答走 SSE：长回答边出边读，用户不必盯着空白等十几秒。
-   *
-   * 出错时服务端已经把这个对话轮次建好了，只能把内容换成提示语，
-   * 不能像非流式那样整轮回滚——回滚会让已经显示的字突然消失。
-   */
-  function askArticleStream(
-    id: number,
-    questionText: string,
-    history: { role: string; content: string }[],
+  /** 统一的 SSE 流式问答执行器，同时支撑单篇、知识库与批量分析。 */
+  function runStreamAsk(
+    path: string,
+    payload: Record<string, unknown>,
     turn: Turn,
+    mapCitations: (items: StreamCitation[]) => CitationRef[],
   ): Promise<void> {
     return new Promise((resolve) => {
       let settled = false
@@ -160,52 +431,28 @@ export const useAssistantStore = defineStore('assistant', () => {
       }
       activeFinish = finish
 
-      handle = streamPost(
-        `/api/ai/articles/${id}/ask/stream`,
-        { question: questionText, history },
-        {
-          onChunk: (piece) => {
-            turn.content += piece
-          },
-          onCitations: (items) => {
-            turn.citations = items.map((item) => ({
-              index: item.index,
-              label: `[${item.index}]`,
-              articleId: id,
-              documentId: null,
-              text: item.text,
-            }))
-          },
-          onError: (message) => {
-            if (!turn.content) turn.content = message
-            finish()
-          },
-          onDone: finish,
+      handle = streamPost(path, payload, {
+        onMeta: (meta) => {
+          if (meta.model) turn.model = meta.model
         },
-      )
+        onChunk: (piece) => {
+          turn.content += piece
+        },
+        onCitations: (items) => {
+          turn.citations = mapCitations(items)
+        },
+        onError: (message) => {
+          if (!turn.content) turn.content = message
+          finish()
+        },
+        onDone: finish,
+      })
     })
-  }
-
-  function applyKbAnswer(result: KbAnswer, turn: Turn): void {
-    turn.streaming = false
-    if (!result.enabled) {
-      turn.content = result.reason || '本实例还没有配置向量模型。'
-      return
-    }
-    turn.content = result.answer
-    turn.citations = result.citations.map((item) => ({
-      index: item.index,
-      label: `${item.document_title} · ${item.seq + 1}`,
-      articleId: item.article_id,
-      documentId: item.document_id,
-      text: item.text,
-      seq: item.seq,
-    }))
   }
 
   /**
    * 点引用：文章问答回到正文对应段落并高亮，知识库问答在 AI 页展开
-   * 那份文档定位到片段。两处都只发信号，滚动与高亮由所在视图做。
+   * 那份文档定位到片段，批量分析通知阅读页打开对应文章。
    */
   function followCitation(cite: CitationRef): void {
     citationNonce += 1
@@ -213,7 +460,16 @@ export const useAssistantStore = defineStore('assistant', () => {
       kbFocus.value = { documentId: cite.documentId, seq: cite.seq ?? 0, nonce: citationNonce }
       return
     }
+    if (context.value === 'batch' && cite.articleId != null) {
+      articleFocus.value = { articleId: cite.articleId, nonce: citationNonce }
+      return
+    }
     if (cite.text) highlight.value = { text: cite.text, nonce: citationNonce }
+  }
+
+  function followCitationIndex(turn: Turn, index: number): void {
+    const found = turn.citations.find((item) => item.index === index)
+    if (found) followCitation(found)
   }
 
   /** 流式摘要：结果直接交给调用方展示，不进对话列表 */
@@ -255,26 +511,44 @@ export const useAssistantStore = defineStore('assistant', () => {
     error.value = ''
     highlight.value = null
     kbFocus.value = null
+    articleFocus.value = null
   }
 
   return {
     status,
     context,
     articleId,
+    skills,
+    selectedSkillId,
+    contextSkills,
+    activeSkill,
+    selectedModel,
+    activeModel,
+    availableModels,
+    gatewayModels,
+    modelsLoading,
+    modelsMessage,
+    batchFilter,
+    batchLimit,
     turns,
     question,
     busy,
     error,
     highlight,
     kbFocus,
+    articleFocus,
     enabled,
     canAsk,
     contextLabel,
     loadStatus,
+    loadModels,
+    setSkill,
+    setModel,
     setContext,
     setArticle,
     ask,
     followCitation,
+    followCitationIndex,
     summarizeStream,
     stopStream,
     reset,

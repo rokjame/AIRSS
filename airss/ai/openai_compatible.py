@@ -16,11 +16,15 @@ from collections.abc import AsyncIterator
 import httpx
 
 from airss.ai.types import (
+    MODELS_TIMEOUT,
+    PROBE_TIMEOUT,
+    REQUEST_TIMEOUT,
     Chunk,
     Completion,
     Message,
     ProviderError,
     Usage,
+    create_http_client,
     parse_model_names,
 )
 
@@ -29,7 +33,7 @@ log = logging.getLogger(__name__)
 COMPLETIONS_PATH = "/chat/completions"
 EMBEDDINGS_PATH = "/embeddings"
 MODELS_PATH = "/models"
-TIMEOUT = 120.0
+TIMEOUT = REQUEST_TIMEOUT
 # 连通性测试的预算。推理模型的思考过程也计入 max_tokens，给小了必然空返回。
 CHECK_MAX_TOKENS = 512
 
@@ -82,17 +86,25 @@ class OpenAICompatibleProvider:
             payload["stream_options"] = {"include_usage": True}
         return payload
 
-    async def _client_or_new(self) -> tuple[httpx.AsyncClient, bool]:
+    async def _client_or_new(
+        self, *, timeout: float | httpx.Timeout = TIMEOUT
+    ) -> tuple[httpx.AsyncClient, bool]:
         if self._client is not None:
             return self._client, False
-        return httpx.AsyncClient(timeout=TIMEOUT), True
+        return create_http_client(self.base_url, timeout=timeout), True
 
     # ---- 非流式 ----
 
-    async def complete(
-        self, messages: list[Message], *, max_tokens: int | None = None, temperature: float = 0.3
+    async def _complete(
+        self,
+        messages: list[Message],
+        *,
+        max_tokens: int | None = None,
+        temperature: float = 0.3,
+        timeout: float | httpx.Timeout = TIMEOUT,
+        timeout_message: str = "AI 服务响应超时",
     ) -> Completion:
-        client, owned = await self._client_or_new()
+        client, owned = await self._client_or_new(timeout=timeout)
         try:
             response = await client.post(
                 f"{self.base_url}{COMPLETIONS_PATH}",
@@ -104,7 +116,7 @@ class OpenAICompatibleProvider:
             _raise_for_status(response)
             data = _as_dict(response)
         except httpx.TimeoutException:
-            raise ProviderError("AI 服务响应超时") from None
+            raise ProviderError(timeout_message) from None
         except httpx.HTTPError as exc:
             raise ProviderError(f"无法连接 AI 服务：{exc}") from None
         finally:
@@ -124,6 +136,11 @@ class OpenAICompatibleProvider:
             usage=_usage_of(data),
             raw=data,
         )
+
+    async def complete(
+        self, messages: list[Message], *, max_tokens: int | None = None, temperature: float = 0.3
+    ) -> Completion:
+        return await self._complete(messages, max_tokens=max_tokens, temperature=temperature)
 
     # ---- 流式 ----
 
@@ -224,8 +241,11 @@ class OpenAICompatibleProvider:
         预算烧在 reasoning 上，5 个 token 连一句"ok"都产不出来，测试就
         会报成"服务返回了空结果"，看起来像配置填错了。
         """
-        result = await self.complete(
-            [Message(role="user", content="说\"ok\"")], max_tokens=CHECK_MAX_TOKENS
+        result = await self._complete(
+            [Message(role="user", content="说\"ok\"")],
+            max_tokens=CHECK_MAX_TOKENS,
+            timeout=PROBE_TIMEOUT,
+            timeout_message="AI 服务连通性测试超时，请检查网关响应或模型是否可用",
         )
         if not result.text:
             raise ProviderError("AI 服务没有返回任何内容，请检查模型名称是否可用")
@@ -237,7 +257,7 @@ class OpenAICompatibleProvider:
         不少网关（尤其自建反代）没实现 `/models`，所以 404 单独说清楚，
         否则管理员会以为是密钥问题。
         """
-        client, owned = await self._client_or_new()
+        client, owned = await self._client_or_new(timeout=MODELS_TIMEOUT)
         try:
             response = await client.get(
                 f"{self.base_url}{MODELS_PATH}", headers=self._headers()
@@ -247,7 +267,7 @@ class OpenAICompatibleProvider:
             _raise_for_status(response)
             data = _as_dict(response)
         except httpx.TimeoutException:
-            raise ProviderError("AI 服务响应超时") from None
+            raise ProviderError("获取模型清单响应超时，请检查网关状态或手工填写模型名称") from None
         except httpx.HTTPError as exc:
             raise ProviderError(f"无法连接 AI 服务：{exc}") from None
         finally:

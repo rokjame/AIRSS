@@ -179,6 +179,47 @@ export interface AiStatus {
   enabled: boolean
   supports_embeddings: boolean
   target_language: string
+  chat_model?: string
+  configured_models?: string[]
+}
+
+export interface AiSkill {
+  id: string
+  name: string
+  category: string
+  tagline: string
+  description: string
+  contexts: string[]
+  default_contexts: string[]
+  output_sections: string[]
+  quick_prompts: string[]
+  version: string
+}
+
+export interface AiSkillsResponse {
+  skills: AiSkill[]
+  default_by_context: Record<string, string>
+}
+
+export interface AiModelsSwitchResponse {
+  enabled: boolean
+  current: string
+  configured_models: string[]
+  gateway_models: string[]
+  models: string[]
+  source: string
+  message: string
+}
+
+export interface StreamCitation {
+  index: number
+  text: string
+  title?: string
+  article_id?: number | null
+  document_id?: number | null
+  document_title?: string
+  chunk_id?: number
+  seq?: number
 }
 
 export interface AiTextResult {
@@ -345,6 +386,11 @@ export interface AiModelsRequest {
   provider?: string
   base_url?: string
   api_key?: string
+  clear_api_key?: boolean
+}
+
+export interface AiTestRequest extends AiModelsRequest {
+  model?: string
 }
 
 export interface AiModelsResponse {
@@ -763,12 +809,27 @@ export const api = {
   applyAllRules: () => http.post<{ applied: number }>('/api/rules/apply-all'),
 
   aiStatus: () => http.get<AiStatus>('/api/ai/status'),
+  aiSkills: (context = '') =>
+    http.get<AiSkillsResponse>(
+      `/api/ai/skills${context ? `?context=${encodeURIComponent(context)}` : ''}`,
+    ),
+  aiSwitchModels: (refresh = false) =>
+    http.get<AiModelsSwitchResponse>(`/api/ai/models${refresh ? '?refresh=true' : ''}`),
   summarize: (id: number, detailed = false, refresh = false) =>
     http.post<AiTextResult>(`/api/ai/articles/${id}/summary`, { detailed, refresh }),
   translate: (id: number, targetLanguage = '') =>
     http.post<AiTextResult>(`/api/ai/articles/${id}/translate`, { target_language: targetLanguage }),
-  askArticle: (id: number, question: string, history: { role: string; content: string }[]) =>
-    http.post<AiAnswer>(`/api/ai/articles/${id}/ask`, { question, history }),
+  askArticle: (
+    id: number,
+    question: string,
+    history: { role: string; content: string }[],
+    options: { skill?: string; model?: string } = {},
+  ) =>
+    http.post<AiAnswer>(`/api/ai/articles/${id}/ask`, {
+      question,
+      history,
+      ...options,
+    }),
 
   batch: (payload: {
     article_ids?: number[]
@@ -825,7 +886,8 @@ export const api = {
   aiAdminConfig: () => http.get<AiAdminConfig>('/api/admin/ai/config'),
   updateAiAdminConfig: (payload: AiAdminConfigUpdate) =>
     http.put<AiAdminConfig>('/api/admin/ai/config', payload),
-  testAiAdminConfig: () => http.post<AiTestResponse>('/api/admin/ai/test', {}),
+  testAiAdminConfig: (payload: AiTestRequest = {}) =>
+    http.post<AiTestResponse>('/api/admin/ai/test', payload),
   aiModels: (payload: AiModelsRequest = {}) =>
     http.post<AiModelsResponse>('/api/admin/ai/models', payload),
   clearAiCache: (feature = '') =>
@@ -860,8 +922,11 @@ export const api = {
   kbDelete: (id: number) => http.delete<{ deleted: boolean }>(`/api/kb/documents/${id}`),
   kbChunks: (id: number) => http.get<KbChunk[]>(`/api/kb/documents/${id}/chunks`),
   kbSearch: (q: string) => http.get<KbSearchResult>(`/api/kb/search?q=${encodeURIComponent(q)}`),
-  kbAsk: (question: string, history: { role: string; content: string }[] = []) =>
-    http.post<KbAnswer>('/api/kb/ask', { question, history }),
+  kbAsk: (
+    question: string,
+    history: { role: string; content: string }[] = [],
+    options: { skill?: string; model?: string } = {},
+  ) => http.post<KbAnswer>('/api/kb/ask', { question, history, ...options }),
 }
 
 /**
@@ -875,7 +940,8 @@ export function streamPost(
     onChunk: (text: string) => void
     onError: (message: string) => void
     onDone: () => void
-    onCitations?: (items: { index: number; text: string }[]) => void
+    onMeta?: (meta: { model?: string; skill?: string }) => void
+    onCitations?: (items: StreamCitation[]) => void
   },
 ): { stop: () => void } {
   const controller = new AbortController()
@@ -935,7 +1001,8 @@ function handleEvent(
     onChunk: (text: string) => void
     onError: (message: string) => void
     onDone: () => void
-    onCitations?: (items: { index: number; text: string }[]) => void
+    onMeta?: (meta: { model?: string; skill?: string }) => void
+    onCitations?: (items: StreamCitation[]) => void
   },
 ): boolean {
   let name = 'message'
@@ -948,6 +1015,15 @@ function handleEvent(
   const text = data.join('\n')
   if (!text) return false
 
+  if (name === 'meta') {
+    try {
+      const parsed = JSON.parse(text) as { model?: string; skill?: string }
+      handlers.onMeta?.(parsed)
+    } catch {
+      // 忽略元信息解析异常
+    }
+    return false
+  }
   if (name === 'error') {
     try {
       handlers.onError(String((JSON.parse(text) as { error?: string }).error ?? '生成失败'))
@@ -958,7 +1034,7 @@ function handleEvent(
   }
   if (name === 'citations') {
     try {
-      const parsed = JSON.parse(text) as { citations?: { index: number; text: string }[] }
+      const parsed = JSON.parse(text) as { citations?: StreamCitation[] }
       if (parsed.citations) handlers.onCitations?.(parsed.citations)
     } catch {
       // 引用只是锦上添花，解析失败不影响已生成的回答

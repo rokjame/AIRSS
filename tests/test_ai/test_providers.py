@@ -9,7 +9,15 @@ import pytest
 
 from airss.ai.anthropic import AnthropicProvider
 from airss.ai.openai_compatible import OpenAICompatibleProvider
-from airss.ai.types import Message, ProviderError, parse_model_names
+from airss.ai.types import (
+    MODELS_TIMEOUT,
+    PROBE_TIMEOUT,
+    Message,
+    ProviderError,
+    create_http_client,
+    is_loopback_url,
+    parse_model_names,
+)
 from tests.fake_upstream import (
     FakeUpstream,
     anthropic_completion,
@@ -269,3 +277,61 @@ def test_parse_model_names_accepts_other_shapes() -> None:
     ]
     assert parse_model_names({"data": []}) == []
     assert parse_model_names("nope") == []
+
+
+def test_is_loopback_url_recognizes_local_hosts() -> None:
+    assert is_loopback_url("http://127.0.0.1:8787/v1") is True
+    assert is_loopback_url("http://localhost:11434/v1") is True
+    assert is_loopback_url("http://[::1]:8080/v1") is True
+    assert is_loopback_url("https://api.openai.com/v1") is False
+    assert is_loopback_url("") is False
+
+
+@pytest.mark.asyncio
+async def test_loopback_client_bypasses_env_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """访问本地网关时不能受系统/环境变量代理影响，公网地址仍继承代理。"""
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+
+    local_client = create_http_client("http://127.0.0.1:8787/v1", timeout=PROBE_TIMEOUT)
+    remote_client = create_http_client("https://api.example.com/v1", timeout=PROBE_TIMEOUT)
+    try:
+        assert local_client._mounts == {}
+        assert remote_client._mounts != {}
+    finally:
+        await local_client.aclose()
+        await remote_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_probe_and_models_use_short_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """check() 与 list_models() 不能沿用 120s 长超时，遇到挂死网关要快速给出超时提示。"""
+    seen_timeouts: list[httpx.Timeout | float] = []
+    upstream = FakeUpstream(lambda r: httpx.Response(200, json={"data": [{"id": "m1"}]}))
+
+    def fake_create(base_url: str, *, timeout=PROBE_TIMEOUT):  # type: ignore[no-untyped-def]
+        seen_timeouts.append(timeout)
+        return httpx.AsyncClient(transport=upstream.client._transport, timeout=timeout)
+
+    monkeypatch.setattr("airss.ai.openai_compatible.create_http_client", fake_create)
+    monkeypatch.setattr("airss.ai.anthropic.create_http_client", fake_create)
+
+    oa = OpenAICompatibleProvider(base_url="http://127.0.0.1:8787/v1", api_key="", model="m1")
+    ant = AnthropicProvider(base_url="http://127.0.0.1:8787", api_key="k", model="m1")
+    assert await oa.list_models() == ["m1"]
+    assert await ant.list_models() == ["m1"]
+    assert seen_timeouts == [MODELS_TIMEOUT, MODELS_TIMEOUT]
+
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("stalled", request=request)
+
+    oa_timeout, _ = openai_provider(timeout_handler)
+    ant_timeout, _ = anthropic_provider(timeout_handler)
+    with pytest.raises(ProviderError, match="超时"):
+        await oa_timeout.check()
+    with pytest.raises(ProviderError, match="超时"):
+        await oa_timeout.list_models()
+    with pytest.raises(ProviderError, match="超时"):
+        await ant_timeout.check()
+    with pytest.raises(ProviderError, match="超时"):
+        await ant_timeout.list_models()

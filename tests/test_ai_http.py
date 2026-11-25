@@ -363,3 +363,76 @@ async def test_models_endpoint_requires_admin(client: httpx.AsyncClient) -> None
     )
     response = await client.post("/api/admin/ai/models", json={})
     assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_test_endpoint_accepts_unsaved_form_values(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """设置页点「测试 API 连通性」可直接测未保存的地址/模型/清除密钥状态，且掩码密钥沿用库中真值。"""
+    await login_admin(client)
+    await client.put(
+        "/api/admin/ai/config",
+        json={
+            "provider": "openai_compatible",
+            "base_url": "https://old.example.com/v1",
+            "api_key": "sk-saved-secret",
+            "models": {"default": "old-model"},
+        },
+    )
+    masked_key = (await client.get("/api/admin/ai/config")).json()["api_key"]
+
+    captured: list[tuple[str, str, str, str]] = []
+    upstream = FakeUpstream(lambda r: openai_completion("ok", model="draft-model"))
+
+    def fake_build(cfg, *, feature="", client=None):  # type: ignore[no-untyped-def]
+        captured.append((cfg.provider, cfg.base_url, cfg.api_key, cfg.models.default))
+        return OpenAICompatibleProvider(
+            base_url=cfg.base_url,
+            api_key=cfg.api_key,
+            model=cfg.models.default,
+            client=upstream.client,
+        )
+
+    monkeypatch.setattr(ai_config, "build_provider", fake_build)
+
+    # 未保存的新地址 + 新模型 + 掩码密钥：沿用库里真钥但用新地址与新模型探测
+    response = await client.post(
+        "/api/admin/ai/test",
+        json={
+            "provider": "openai_compatible",
+            "base_url": "http://127.0.0.1:8787/v1",
+            "api_key": masked_key,
+            "model": "draft-model",
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    assert captured[-1] == (
+        "openai_compatible",
+        "http://127.0.0.1:8787/v1",
+        "sk-saved-secret",
+        "draft-model",
+    )
+
+    # clear_api_key=True 时应覆盖库里已存密钥为空字符串
+    response2 = await client.post(
+        "/api/admin/ai/test",
+        json={
+            "provider": "openai_compatible",
+            "base_url": "http://127.0.0.1:8787/v1",
+            "clear_api_key": True,
+            "model": "draft-model",
+        },
+    )
+    assert response2.status_code == 200
+    assert captured[-1][2] == ""
+
+    # 显式清空服务地址或模型时不应默默回落到旧配置
+    response3 = await client.post(
+        "/api/admin/ai/test",
+        json={"base_url": "", "model": "draft-model"},
+    )
+    assert response3.status_code == 200
+    assert response3.json()["ok"] is False

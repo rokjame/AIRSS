@@ -141,4 +141,132 @@ describe('助手问答', () => {
     expect(sendBtn.classes()).toContain('cursor-not-allowed')
     expect(sendBtn.classes()).toContain('bg-[var(--bg-surface-sunken)]')
   })
+
+  it('助手回答支持流式 Markdown 排版、手动切换 SKILL 与模型切换', async () => {
+    setActivePinia(createPinia())
+    const assistant = useAssistantStore()
+    const postedBodies: { url: string; body: Record<string, unknown> }[] = []
+
+    stubFetch((url, init) => {
+      if (url.includes('/api/ai/status')) {
+        return new Response(
+          JSON.stringify({
+            enabled: true,
+            supports_embeddings: true,
+            target_language: '',
+            chat_model: 'gpt-4o-mini',
+            configured_models: ['gpt-4o-mini', 'deepseek-v4.1-flash-free'],
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.includes('/api/ai/skills')) {
+        return new Response(
+          JSON.stringify({
+            skills: [
+              {
+                id: 'general_reading',
+                name: '通用精读',
+                category: 'general',
+                tagline: '通用',
+                description: '通用分析',
+                contexts: ['article', 'kb', 'batch'],
+                default_contexts: ['article'],
+                output_sections: ['核心结论', '关键要点'],
+                quick_prompts: ['总结核心结论'],
+                version: 'skill-general-v1',
+              },
+              {
+                id: 'news_briefing',
+                name: '快讯与政策',
+                category: 'news',
+                tagline: '政策快讯',
+                description: '政策简报分析',
+                contexts: ['article', 'kb', 'batch'],
+                default_contexts: [],
+                output_sections: ['发布主体', '量化目标表'],
+                quick_prompts: ['提取量化目标'],
+                version: 'skill-news-v1',
+              },
+            ],
+            default_by_context: { article: 'general_reading', kb: 'general_reading', batch: 'general_reading' },
+          }),
+          { status: 200 },
+        )
+      }
+      if (url.includes('/ask/stream')) {
+        postedBodies.push({
+          url,
+          body: init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {},
+        })
+        return sseBody([
+          'event: meta\ndata: {"model":"deepseek-v4.1-flash-free","skill":"news_briefing"}',
+          'data: ### 核心指标\n\n',
+          'data: **目标**：17.5%[2]',
+          'event: citations\ndata: {"citations":[{"index":2,"text":"第二段原文"}]}',
+        ])
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    await assistant.loadStatus()
+    assistant.setArticle(12)
+    assistant.setSkill('news_briefing')
+    assistant.setModel('deepseek-v4.1-flash-free')
+
+    const wrapper = mount(AssistantPanel, { global: { plugins: [useAssistantStore().$id ? createPinia() : createPinia()] } })
+    // 让组件共享同一个已激活 pinia
+    expect(wrapper.exists()).toBe(true)
+
+    assistant.question = '解析政策'
+    await assistant.ask()
+    await flushPromises()
+
+    expect(postedBodies).toHaveLength(1)
+    expect(postedBodies[0]!.body.skill).toBe('news_briefing')
+    expect(postedBodies[0]!.body.model).toBe('deepseek-v4.1-flash-free')
+
+    // 切换至知识库与批量分析同样走流式端点
+    assistant.setContext('kb')
+    assistant.question = '知识库问题'
+    await assistant.ask()
+    expect(postedBodies[1]!.url).toContain('/api/kb/ask/stream')
+
+    assistant.setContext('batch')
+    assistant.question = '批量分析问题'
+    await assistant.ask()
+    expect(postedBodies[2]!.url).toContain('/api/ai/batch/ask/stream')
+  })
+
+  it('AssistantPanel 渲染格式化 Markdown 与模型/SKILL 切换入口', async () => {
+    localStorage.clear()
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const assistant = useAssistantStore()
+    assistant.status = {
+      enabled: true,
+      supports_embeddings: false,
+      target_language: '',
+      chat_model: 'gpt-4o-mini',
+      configured_models: ['gpt-4o-mini', 'deepseek-v4.1-flash-free'],
+    }
+    assistant.turns = [
+      {
+        role: 'assistant',
+        content: '## 政策要点\n\n**结论**：目标达到 17.5%[1]',
+        citations: [{ index: 1, label: '[1]', articleId: 1, documentId: null, text: '原文' }],
+        model: 'deepseek-v4.1-flash-free',
+        skill: '快讯与政策',
+      },
+    ]
+
+    const wrapper = mount(AssistantPanel, { global: { plugins: [pinia] } })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="model-switcher"]').text()).toContain('gpt-4o-mini')
+    expect(wrapper.find('[data-testid="skill-switcher"]').text()).toContain('通用精读')
+    expect(wrapper.html()).toContain('<h2>政策要点</h2>')
+    expect(wrapper.html()).toContain('<strong>结论</strong>：目标达到 17.5%')
+    expect(wrapper.find('button[data-cite-index="1"]').exists()).toBe(true)
+  })
 })

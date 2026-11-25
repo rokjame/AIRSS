@@ -62,6 +62,8 @@ import {
   api,
   ApiError,
   type AiAdminConfig,
+  type AiModelsRequest,
+  type AiTestRequest,
   type AiTestResponse,
   type OpmlImportResult,
   type User,
@@ -74,6 +76,7 @@ import {
   type SettingItem,
 } from '@/api'
 import { useFeedStore } from '@/stores/feed'
+import { useAssistantStore } from '@/stores/assistant'
 import { useSessionStore } from '@/stores/session'
 import { readerFontStacks, THEME_STYLES } from '@/design/tokens'
 import { resetMediaCacheFlag } from '@/utils/mediaProxy'
@@ -533,6 +536,7 @@ async function loadAiConfig() {
     aiForm.value = config
     newApiKey.value = ''
     clearApiKeyFlag.value = false
+    void useAssistantStore().loadStatus()
     // 打开页面就把模型清单备好，用户点输入框即可下拉，不必先点按钮
     if (config.base_url.trim()) void loadModelOptions()
   } catch (err) {
@@ -543,14 +547,24 @@ async function loadAiConfig() {
   }
 }
 
+function buildAiProbePayload(): AiModelsRequest {
+  const payload: AiModelsRequest = {
+    provider: aiForm.value.provider,
+    base_url: aiForm.value.base_url,
+  }
+  if (clearApiKeyFlag.value) {
+    payload.clear_api_key = true
+  } else {
+    const key = newApiKey.value.trim() || aiForm.value.api_key
+    if (key) payload.api_key = key
+  }
+  return payload
+}
+
 /** 静默拉模型清单，给下拉备料。失败只是没有候选，不弹错误。 */
 async function loadModelOptions() {
   try {
-    const res = await api.aiModels({
-      provider: aiForm.value.provider,
-      base_url: aiForm.value.base_url,
-      api_key: newApiKey.value.trim() || aiForm.value.api_key,
-    })
+    const res = await api.aiModels(buildAiProbePayload())
     if (res.ok) modelOptions.value = res.models || []
   } catch {
     // 候选清单拿不到不影响手填，这里刻意不提示
@@ -588,6 +602,7 @@ async function handleSaveAiConfig() {
     aiForm.value = updated
     newApiKey.value = ''
     clearApiKeyFlag.value = false
+    void useAssistantStore().loadStatus()
     message.success('AI 模型与网关配置已成功保存')
   } catch (err) {
     const msg = err instanceof ApiError ? err.message : '保存 AI 配置失败'
@@ -601,7 +616,11 @@ async function handleTestAiConnection() {
   aiTesting.value = true
   aiTestResult.value = null
   try {
-    const res = await api.testAiAdminConfig()
+    const payload: AiTestRequest = {
+      ...buildAiProbePayload(),
+      model: aiForm.value.models.default,
+    }
+    const res = await api.testAiAdminConfig(payload)
     aiTestResult.value = res
     if (res.ok) {
       message.success(`连接测试成功！响应模型：${res.model || aiForm.value.models.default}`)
@@ -621,11 +640,7 @@ async function handleTestAiConnection() {
 async function handleFetchModels() {
   modelsLoading.value = true
   try {
-    const res = await api.aiModels({
-      provider: aiForm.value.provider,
-      base_url: aiForm.value.base_url,
-      api_key: newApiKey.value.trim() || aiForm.value.api_key,
-    })
+    const res = await api.aiModels(buildAiProbePayload())
     if (!res.ok) {
       message.warning(res.message || '未能获取模型清单')
       return
@@ -1895,7 +1910,7 @@ onMounted(() => {
                 <!-- 连通性测试 -->
                 <div class="pt-4 border-t border-[var(--border-subtle)] flex flex-wrap items-center justify-between gap-3">
                   <div class="text-xs text-[var(--text-muted)]">
-                    在保存配置后，可随时发起轻量连通性测试验证鉴权与模型可用性。
+                    支持直接使用当前页面填写的服务地址、密钥与默认模型发起轻量连通性测试，无需先保存。
                   </div>
                   <button
                     type="button"

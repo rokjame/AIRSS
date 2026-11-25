@@ -32,8 +32,10 @@ const CONFIG = {
 
 interface Calls {
   models: number
+  tests: number
   saves: number
   bodies: unknown[]
+  testBodies: unknown[]
 }
 
 function makeRouter() {
@@ -51,11 +53,19 @@ function makeRouter() {
  * 高级设置，返回 `{}` 会让 a-table 收到 undefined 而炸掉。
  */
 function stubBackend(modelsResult: unknown): Calls {
-  const calls: Calls = { models: 0, saves: 0, bodies: [] }
+  const calls: Calls = { models: 0, tests: 0, saves: 0, bodies: [], testBodies: [] }
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: string, init?: RequestInit) => {
       const url = String(input)
+      if (url.includes('/api/admin/ai/test')) {
+        calls.tests += 1
+        calls.testBodies.push(init?.body ? JSON.parse(String(init.body)) : null)
+        return new Response(
+          JSON.stringify({ ok: true, model: 'draft-model', message: '连接正常' }),
+          { status: 200 },
+        )
+      }
       if (url.includes('/api/admin/ai/models')) {
         calls.models += 1
         calls.bodies.push(init?.body ? JSON.parse(String(init.body)) : null)
@@ -215,6 +225,28 @@ describe('设置页 AI 面板：密钥保存与模型下拉', () => {
     expect(wrapper.text()).toContain('点右侧按钮从服务商读取模型清单')
     // 输入框仍然可用
     expect(wrapper.findAll('input[role="combobox"]').length).toBeGreaterThanOrEqual(4)
+  })
+
+  it('点击「测试 API 连通性」会把未保存的地址、密钥与默认模型一并提交', async () => {
+    const calls = stubBackend({ ok: true, models: ['gpt-4o-mini'], message: '' })
+    const wrapper = await mountSettings()
+    await flushPromises()
+
+    await wrapper.find('input[placeholder*="api.deepseek.com"]').setValue('http://127.0.0.1:8787/v1')
+    await wrapper.find('input[type="password"]').setValue('sk-draft-123')
+    await wrapper.findAll('.model-picker input[role="combobox"]')[0]!.setValue('deepseek-v4.1-flash-free')
+
+    const testBtn = wrapper.findAll('button').find((b) => b.text().includes('测试 API 连通性'))
+    await testBtn!.trigger('click')
+    await flushPromises()
+
+    expect(calls.tests).toBe(1)
+    expect(calls.testBodies[0]).toEqual({
+      provider: 'openai_compatible',
+      base_url: 'http://127.0.0.1:8787/v1',
+      api_key: 'sk-draft-123',
+      model: 'deepseek-v4.1-flash-free',
+    })
   })
 })
 

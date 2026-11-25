@@ -16,10 +16,12 @@ from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict
 
 from airss.ai import cache as ai_cache
+from airss.ai import config as ai_config
 from airss.ai import service as ai_service
 from airss.ai.citations import cited_indices, number_paragraphs
 from airss.ai.crypto import SecretBox
 from airss.ai.prompts import ARTICLE_QA, TRANSLATE, summary_prompt
+from airss.ai.skills import apply_skill_prompt, default_skill_id, get_skill, list_skills
 from airss.ai.types import FEATURE_CHAT, FEATURE_SUMMARY, FEATURE_TRANSLATE, ProviderError
 from airss.ai.usage import BudgetExceeded
 from airss.api.sse import error_event, named_event, stream_response
@@ -81,6 +83,8 @@ class AskRequest(BaseModel):
     # 对话历史由客户端带上：服务端不存会话，也就不会把 A 文章的上下文
     # 串到 B 文章上。前端换文章时直接丢弃历史即可。
     history: list[Turn] = []
+    skill: str = ""
+    model: str = ""
 
 
 class Citation(BaseModel):
@@ -100,6 +104,36 @@ class StatusResponse(BaseModel):
     enabled: bool
     supports_embeddings: bool
     target_language: str
+    chat_model: str = ""
+    configured_models: list[str] = []
+
+
+class SkillItem(BaseModel):
+    id: str
+    name: str
+    category: str
+    tagline: str
+    description: str
+    contexts: list[str]
+    default_contexts: list[str]
+    output_sections: list[str]
+    quick_prompts: list[str]
+    version: str
+
+
+class SkillsResponse(BaseModel):
+    skills: list[SkillItem]
+    default_by_context: dict[str, str]
+
+
+class AssistantModelsResponse(BaseModel):
+    enabled: bool
+    current: str = ""
+    configured_models: list[str] = []
+    gateway_models: list[str] = []
+    models: list[str] = []
+    source: str = "configured"
+    message: str = ""
 
 
 def _ctx(request: Request) -> tuple[Database, Clock, SecretBox]:
@@ -157,10 +191,69 @@ async def _article_text(
 async def status_(request: Request, user: CurrentUser) -> StatusResponse:
     db, clock, box = _ctx(request)
     service = await _service(db, clock, box)
+    chat_model = service.config.models.for_feature(FEATURE_CHAT) or service.config.models.default
     return StatusResponse(
         enabled=service.configured,
         supports_embeddings=service.config.supports_embeddings,
         target_language=service.config.target_language,
+        chat_model=chat_model,
+        configured_models=service.config.available_chat_models,
+    )
+
+
+@router.get("/skills")
+async def skills_list(user: CurrentUser, context: str = "") -> SkillsResponse:
+    """列出助手内置的生产级分析 SKILL 及各上下文默认推荐。"""
+    _ = user
+    items = [SkillItem(**spec.to_dict()) for spec in list_skills(context)]
+    return SkillsResponse(
+        skills=items,
+        default_by_context={
+            ctx: default_skill_id(ctx) for ctx in ("article", "kb", "batch")
+        },
+    )
+
+
+@router.get("/models")
+async def assistant_models(
+    request: Request, user: CurrentUser, refresh: bool = False
+) -> AssistantModelsResponse:
+    """返回助手可切换的模型列表。默认零网络开销；传 refresh=true 时向网关探测清单。"""
+    _ = user
+    db, clock, box = _ctx(request)
+    service = await _service(db, clock, box)
+    cfg = service.config
+    configured = cfg.available_chat_models
+    current = cfg.models.for_feature(FEATURE_CHAT) or cfg.models.default
+    if not service.configured:
+        return AssistantModelsResponse(enabled=False, message=NOT_CONFIGURED)
+
+    gateway_models: list[str] = []
+    source = "configured"
+    message = ""
+    if refresh:
+        try:
+            probe = ai_config.build_provider(cfg, feature=FEATURE_CHAT)
+            gateway_models = await probe.list_models()
+            source = "gateway"
+        except ProviderError as exc:
+            message = str(exc)
+        except Exception as exc:  # noqa: BLE001 - 上游异常不阻塞已有模型切换
+            message = f"获取网关模型清单失败：{exc}"
+
+    merged: list[str] = []
+    for name in [*configured, *gateway_models]:
+        if name and name not in merged:
+            merged.append(name)
+
+    return AssistantModelsResponse(
+        enabled=True,
+        current=current,
+        configured_models=configured,
+        gateway_models=gateway_models,
+        models=merged,
+        source=source,
+        message=message,
     )
 
 
@@ -295,11 +388,16 @@ async def ask(
     title, body = await _article_text(db, clock, user_id=user.id, article_id=article_id)
     trimmed, _ = ai_service.truncate(body)
     numbered = number_paragraphs(trimmed)
+    try:
+        _, resolved_model = service.resolve_model(FEATURE_CHAT, model=payload.model)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+    prompt = apply_skill_prompt(ARTICLE_QA, payload.skill)
 
     try:
         result = await service.run(
             feature=FEATURE_CHAT,
-            prompt=ARTICLE_QA,
+            prompt=prompt,
             values={
                 "title": title,
                 "body": numbered.rendered,
@@ -307,6 +405,7 @@ async def ask(
                 "question": question,
             },
             cache_content=None,
+            model=payload.model,
         )
     except (BudgetExceeded, ProviderError) as exc:
         return AskResponse(enabled=True, reason=str(exc))
@@ -318,7 +417,7 @@ async def ask(
         if (text := numbered.text_of(index)) is not None
     ]
     return AskResponse(
-        enabled=True, answer=result.text, model=result.model, citations=citations
+        enabled=True, answer=result.text, model=result.model or resolved_model, citations=citations
     )
 
 
@@ -335,22 +434,37 @@ async def ask_stream(
     if not question:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="请先输入问题")
 
+    try:
+        _, resolved_model = service.resolve_model(FEATURE_CHAT, model=payload.model)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from None
+
+    skill_spec = get_skill(payload.skill)
+    prompt = apply_skill_prompt(ARTICLE_QA, payload.skill)
     title, body = await _article_text(db, clock, user_id=user.id, article_id=article_id)
     trimmed, _ = ai_service.truncate(body)
     numbered = number_paragraphs(trimmed)
 
     async def generate():
+        yield named_event(
+            json.dumps(
+                {"model": resolved_model, "skill": skill_spec.id if skill_spec else ""},
+                ensure_ascii=False,
+            ),
+            "meta",
+        )
         answer: list[str] = []
         try:
             async for piece in service.stream(
                 feature=FEATURE_CHAT,
-                prompt=ARTICLE_QA,
+                prompt=prompt,
                 values={
                     "title": title,
                     "body": numbered.rendered,
                     "history": _render_history(payload.history),
                     "question": question,
                 },
+                model=payload.model,
             ):
                 answer.append(piece)
                 yield piece
