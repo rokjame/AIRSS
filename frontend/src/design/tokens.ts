@@ -10,14 +10,14 @@
  */
 
 // ---------------------------------------------------------------------------
-// 字体规范：现代高质感 sans + display，阅读正文支持多样化字体栈
+// 字体规范：中英字形统一对齐，消除跨字族混排导致的高低与粗细割裂
 // ---------------------------------------------------------------------------
 export const fontStacks = {
-  sans: "'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif",
-  serif: "'Iowan Old Style', 'Palatino Linotype', 'Book Antiqua', Georgia, 'Songti SC', 'STSong', 'Source Han Serif SC', 'Noto Serif CJK SC', serif",
-  kaiti: "'LXGW WenKai', '霞鹜文楷', 'STKaiti', 'KaiTi', '楷体', 'Songti SC', serif",
-  display: "'Plus Jakarta Sans', 'Outfit', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', sans-serif",
-  mono: "ui-monospace, 'SFMono-Regular', 'Cascadia Code', Menlo, Consolas, 'Liberation Mono', monospace",
+  sans: "'PingFang SC', 'Microsoft YaHei UI', 'Hiragino Sans GB', 'Microsoft YaHei', 'Source Han Sans SC', 'Noto Sans CJK SC', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+  serif: "'Source Han Serif SC', 'Noto Serif CJK SC', '思源宋体', 'Songti SC', 'STSong', 'Iowan Old Style', 'Palatino Linotype', Georgia, 'FangSong', 'SimSun', serif",
+  kaiti: "'LXGW WenKai Screen', 'LXGW WenKai', '霞鹜文楷', 'STKaiti', 'KaiTi', '楷体', 'Songti SC', serif",
+  display: "'PingFang SC', 'Microsoft YaHei UI', 'Hiragino Sans GB', 'Microsoft YaHei', 'Source Han Sans SC', 'Noto Sans CJK SC', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
+  mono: "ui-monospace, 'SFMono-Regular', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'Liberation Mono', monospace",
 } as const
 
 export const readerFontStacks: Record<'sans' | 'serif' | 'kaiti' | 'mono' | 'custom', string> = {

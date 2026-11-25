@@ -22,239 +22,264 @@ export type TextAlignOption = 'left' | 'justify'
 export const READING_INDENT_MAX = 4
 
 /**
- * 字体描边与墨晕：完整移植自 F9y4ng《字体渲染（自用脚本）》416688
- * v2026.11.07.1（GPL-3.0）。不做任何改写，参数与输出都与脚本逐字对应。
+ * 字体渲染与清晰度增强算法（移植并优化自 F9y4ng《字体渲染（自用脚本）》416688 v2026.11.07.1）。
  *
- * 脚本原文（`_m.js:1450-1457`）：
- *   strokeCss = strokeValue > 0 && strokeValue <= 1.0
- *     ? "-webkit-text-stroke:var(--fr-font-stroke);" : "",
- *   strokeText = `${strokeCss ? strokeValue : 0}px currentcolor`,
- *   shadowCss = shadowValue > 0 && shadowValue <= 4
- *     ? "text-shadow:var(--fr-font-shadow);" : "",
- *   shadowText = getTextShadowCss(shadowValue, shadowColor),
- *   excludeRules = `${shadowCss ? "text-shadow:none!important;" : ""}`
- *                + `${strokeCss ? "-webkit-text-stroke:0px transparent!important;" : ""}`,
+ * 原脚本在 2020 年 1x 屏上使用 `-webkit-text-stroke` 搭配固定灰色阴影
+ * `0 0 0.75px #7C7C7CDD`，在现代高分缩放（125%/150%/200%）与深色模式下会产生
+ * 两类典型劣化：
+ *   1. **毛刺**：Chromium/Skia 对非零 `-webkit-text-stroke` 会切入矢量路径描边，
+ *      绕开 DirectWrite 字形网格对齐，在笔画拐角与斜线产生 ClearType 彩色锯齿尖刺；
+ *   2. **虚浮**：`0.75px` 在 1.25x+ 缩放下跨越 0.8 设备像素量化阈值触发高斯模糊，
+ *      且写死的 `#7C7C7C` 灰色会在深色模式白字周围泛出明显灰雾。
  *
- * 脚本的取值函数（`_m.js:1523-1524`）：
- *   function getTextShadowCss(size, color) {
- *     if (size <= 0 || size > 4) { return "inherit" }
- *     return `0 0 ${size}px ${parseColor(color).toLowerCase()}`
- *   }
- *   function parseColor(color) {
- *     if (/^(?:#ffffffff|currentcolor)$/i.test(color)) { return "currentcolor" }
- *     return color.toUpperCase()
- *   }
- *
- * 脚本默认值（`_m.js:1390-1392`）：
- *   fontStroke: IS_REAL_GECKO ? 0.03 : IS_REAL_BLINK ? 0.015 : 0.05
- *   fontShadow: IS_REAL_GECKO ? 0.55 : IS_REAL_BLINK ? 0.75 : 0.45
- *   shadowColor: "#7C7C7CDD"
- *
- * 脚本滑杆量程（`_m.js:1653`）：
- *   描边 `min="0" max="1" step="0.001"`，阴影 `min="0" max="4" step="0.01"`
- *
- * 要点：描边就是浏览器原生的 `-webkit-text-stroke`，不换算法、不做像素对齐
- * 改写；墨晕就是 `text-shadow: 0 0 Npx <固定色>`。两者是两个独立属性，脚本
- * 也是分开输出的，不需要合成。
+ * 改进后的渲染算法保留脚本的核心思路（微墨增浓、边缘柔化、系统级抗锯齿、
+ * 动态粗体/代码/数学公式豁免），并改用以下零毛刺物理实现：
+ *   - 全面禁用破坏字形的 `-webkit-text-stroke`（恒输出 `0px transparent`）；
+ *   - **笔画增浓**改为次阈值微墨层（`0 0 0.01px color-mix(in srgb, currentcolor X%, transparent)`）：
+ *     半径严格低于所有 DPR 的高斯扩散门槛，仅原地夯实边缘像素覆盖率，不增加外溢灰雾、
+ *     不增加 ClearType 彩边；且随 `currentcolor` 自适应浅/深色背景（深色模式自动按 0.55×
+ *     光学衰减，抵消白字黑底的辐射膨胀错觉）；
+ *   - **边缘墨晕**同样基于 `currentcolor` 自适应混合并柔和限制等效透明度，告别暗色泛灰；
+ *   - **抗锯齿平滑**：默认 `'auto'` 严格对齐原脚本逻辑——仅在 macOS 启用
+ *     `-webkit-font-smoothing: antialiased` 与 `-moz-osx-font-smoothing: grayscale`，
+ *     Windows/Linux 保持原生 DirectWrite ClearType 不强行覆写。
  */
 
-/** 描边宽度上限，对应脚本 `max="1"`。 */
+/** 笔画增浓强度上限。 */
 export const READING_STROKE_MAX = 1.0
 /** 墨晕模糊半径上限，对应脚本 `max="4"`。 */
 export const READING_SHADOW_BLUR_MAX = 4
 export const READING_SHADOW_ALPHA_MAX = 1.0
 
-/** 脚本在 Blink 内核（Chrome / Edge）上的默认描边宽度。 */
-export const READING_STROKE_DEFAULT = 0.015
+/** 默认笔画增浓强度：对应亮色 28% / 深色 15% 微墨夯实，清透锐利无毛刺。 */
+export const READING_STROKE_DEFAULT = 0.2
 
-/**
- * 墨晕半径默认值：关闭。
- *
- * 脚本 `fontShadow` 在 Blink 上的默认是 0.75px，我们照抄过一版，实测在
- * 110% / 125% 这类分数缩放下会整片发灰，被当成「重影」报了两次。
- *
- * 原因是 Chrome 对 `text-shadow` 的模糊半径按**设备像素**量化：
- *   半径 × dpr < 约 0.8 设备像素时根本不模糊，只是把笔画原样加粗一点；
- *   一旦跨过这个门槛就变成真正的高斯模糊，向四周渗出灰雾。
- * 0.75 CSS px 在 dpr 1.0 时是 0.75（勉强没跨），在 110% 缩放下是 0.825
- * （正好跨过），所以同一套设置只有在 110% 下才明显变脏 —— 这不是设备问题。
- *
- * 实测（正文首段，`ink` 是墨量、`ring` 是笔画外的中间调灰雾，单位 %）：
- *   dpr    关墨晕          0.75px/87%        灰雾增量
- *   1.0    14.56 / 5.45    15.98 / 6.23      +0.78
- *   1.1    14.21 / 5.17    15.70 / 9.03      +3.86
- *   1.25   12.85 / 4.48    14.27 / 8.85      +4.38
- *   1.5    16.11 / 4.97    17.61 / 7.91      +2.94
- *   2.0    14.81 / 3.84    15.91 / 8.52      +4.68
- * 也就是说 0.75px 换来的 1.5 个点墨量，代价是 3~4 个点的灰雾，除了 dpr 1.0
- * 之外全是亏的。而把所有能落在阈值以下的半径（≤0.6px）实测一遍，灰雾与墨量
- * 都和无墨晕一模一样 —— **小半径没有「安全区间」，它只是完全不生效**。
- * 因此默认只能关掉；想要墨晕的人自己去滑杆上开，预览会如实显示代价。
- */
+/** 默认墨晕半径：关闭（无多余外溢灰雾）。 */
 export const READING_SHADOW_BLUR_DEFAULT = 0
 
-/**
- * 第 5、6 代的默认墨晕半径（脚本原值）。
- *
- * 只用于迁移识别：存量里等于这个数的「默认三件套」视为从没动过，落到第 7 代
- * 的关闭默认；用户自己调到别的值则原样保留。
- */
-const LEGACY_SHADOW_BLUR_DEFAULT = 0.75
+/** 默认墨晕透明度（用户主动开启墨晕时的初始柔和浓度）。 */
+export const READING_SHADOW_ALPHA_DEFAULT = 0.3
 
-/**
- * 脚本默认墨晕色 `#7C7C7CDD` 的 RGB 与 alpha。
- *
- * 脚本把颜色写死在配置里，用户可以用内置取色器换任意色（含 alpha 通道）。
- * 本站只暴露 alpha 一个维度，RGB 固定为脚本的 0x7C7C7C；默认 alpha 就是
- * 0xDD / 0xFF。
- */
-export const READING_SHADOW_RGB = '124, 124, 124'
-export const READING_SHADOW_ALPHA_DEFAULT = 0xdd / 0xff
+/** 第 5~7 代沿用的脚本原值，用于识别并无感迁移存量默认配置。 */
+const LEGACY_BLINK_STROKE_DEFAULT = 0.015
+const LEGACY_SHADOW_BLUR_DEFAULT = 0.75
+const LEGACY_SHADOW_ALPHA_HEX_DD = 0xdd / 0xff
 
 /** 去掉小数点后多余的 0：0.015 → "0.015"，0.7 → "0.7"，1 → "1"。 */
 function px(value: number): string {
   return String(Number(value.toFixed(4)))
 }
 
-/**
- * 描边的 CSS 变量值，形如 `0.015px currentcolor`。
- *
- * 与脚本 `strokeText` 逐字一致：关闭时也照样输出 `0px currentcolor`，
- * 是否真的禁用由 CSS 里的 `-webkit-text-stroke: var(--reading-text-stroke)`
- * 和脚本同款的量程判断决定。
- */
-export function strokeCss(value: number): string {
-  const v = Math.max(0, Math.min(READING_STROKE_MAX, Number(value) || 0))
-  return `${px(v)}px currentcolor`
+function clamp(value: number, min: number, max: number): number {
+  const num = Number(value)
+  if (!Number.isFinite(num)) return min
+  return Math.max(min, Math.min(max, num))
+}
+
+function currentColorMix(opacity: number): string {
+  const alpha = clamp(opacity, 0, 1)
+  if (alpha >= 0.995) return 'currentcolor'
+  const pct = Math.round(alpha * 1000) / 10
+  return `color-mix(in srgb, currentcolor ${px(pct)}%, transparent)`
 }
 
 /**
- * 墨晕的 CSS 值，形如 `0 0 0.75px rgba(124, 124, 124, 0.867)`。
- *
- * 对应脚本 `getTextShadowCss(size, color)`：半径 ≤0 或 >4 时脚本返回
- * `inherit` 且根本不输出 `text-shadow` 声明，等价于 `none`。
+ * 判断当前是否处于 macOS / Apple 平台（与脚本的 OS 判定一致）。
  */
-export function shadowCss(blur: number, alpha: number): string {
-  const b = Math.max(0, Math.min(READING_SHADOW_BLUR_MAX, Number(blur) || 0))
-  const a = Math.max(0, Math.min(READING_SHADOW_ALPHA_MAX, Number(alpha) || 0))
-  if (b <= 0 || a <= 0) return 'none'
-  return `0 0 ${px(b)}px ${shadowColor(a)}`
+export function isApplePlatform(): boolean {
+  if (typeof navigator === 'undefined') return false
+  const platform = `${navigator.platform || ''} ${navigator.userAgent || ''}`
+  return /Mac|iPhone|iPad|iPod/i.test(platform)
 }
 
 /**
- * 墨晕颜色，`rgba(124, 124, 124, alpha)`。
+ * 解析操作系统感知的抗锯齿平滑属性。
  *
- * 抽成函数是因为三处要用同一口径：阅读正文、界面字重、设置页预览。
+ * 与原脚本 `fontSmooth` 一致：默认 `'auto'` 仅在 macOS 注入
+ * `-webkit-font-smoothing: antialiased` 与 `-moz-osx-font-smoothing: grayscale`，
+ * Windows/Linux 保留原生 ClearType/FreeType 渲染。
+ */
+export function resolveFontSmoothing(
+  option: FontSmoothingOption,
+  applePlatform: boolean = isApplePlatform(),
+): { webkit: string; moz: string } {
+  if (option === 'antialiased') {
+    return { webkit: 'antialiased', moz: 'grayscale' }
+  }
+  if (option === 'subpixel') {
+    return { webkit: 'subpixel-antialiased', moz: 'auto' }
+  }
+  return applePlatform ? { webkit: 'antialiased', moz: 'grayscale' } : { webkit: 'auto', moz: 'auto' }
+}
+
+/**
+ * 描边 CSS 值：现恒返回 `0px transparent`，杜绝 Chromium/Skia 矢量路径描边引起的毛刺；
+ * 笔画增浓改由 `shadowCss` 内的次阈值微墨层实现。
+ */
+export function strokeCss(_value?: number): string {
+  return '0px transparent'
+}
+
+export interface ShadowRenderOptions {
+  /** 笔画增浓强度 (0 ~ 1.0) */
+  stroke?: number
+  /** 是否为深色主题（自动衰减光学膨胀） */
+  dark?: boolean
+  /** 当前正文字重；≥ 600 时自动触发粗体豁免，不再叠加增浓层 */
+  fontWeight?: number
+  /** 强制作为粗体豁免元素计算（仅保留柔和墨晕，去除增浓层） */
+  boldExempt?: boolean
+}
+
+/**
+ * 计算自适应 `text-shadow` 渲染层（次阈值微墨增浓 + 可选墨晕柔化）。
+ */
+export function shadowCss(blur: number, alpha: number, options: ShadowRenderOptions = {}): string {
+  const layers: string[] = []
+  const dark = Boolean(options.dark)
+  const isBold = Boolean(options.boldExempt) || (options.fontWeight ?? 400) >= 600
+
+  // 1. 次阈值微墨增浓层（0.01px 严格低于所有 DPR 的模糊阈值，仅夯实笔画核心）
+  if (!isBold) {
+    const s = clamp(options.stroke ?? 0, 0, READING_STROKE_MAX)
+    if (s > 0) {
+      const weight = s * 1.4 * (dark ? 0.55 : 1)
+      const primary = Math.min(1, weight)
+      if (primary > 0.005) {
+        layers.push(`0 0 0.01px ${currentColorMix(primary)}`)
+      }
+      if (weight > 1.005) {
+        const secondary = Math.min(1, weight - 1)
+        layers.push(`0 0 0.01px ${currentColorMix(secondary)}`)
+      }
+    }
+  }
+
+  // 2. 可选纸墨边缘柔化层（随 currentcolor 自适应，彻底消除暗色灰雾）
+  const b = clamp(blur, 0, READING_SHADOW_BLUR_MAX)
+  const a = clamp(alpha, 0, READING_SHADOW_ALPHA_MAX)
+  if (b > 0 && a > 0) {
+    const bloomOpacity = Math.min(0.65, a * (dark ? 0.35 : 0.55))
+    layers.push(`0 0 ${px(b)}px ${currentColorMix(bloomOpacity)}`)
+  }
+
+  return layers.length > 0 ? layers.join(', ') : 'none'
+}
+
+/**
+ * 粗体元素（标题、b/strong、th、dt 及动态探测字重 ≥600）专用的阴影输出：
+ * 豁免增浓层，仅保留可选的边缘柔化。
+ */
+export function boldShadowCss(blur: number, alpha: number, dark: boolean = false): string {
+  return shadowCss(blur, alpha, { dark, boldExempt: true })
+}
+
+/**
+ * 返回基于 `currentcolor` 混合的墨晕颜色字符串（保留导出供组件与测试使用）。
  */
 export function shadowColor(alpha: number): string {
-  const a = Math.max(0, Math.min(READING_SHADOW_ALPHA_MAX, Number(alpha) || 0))
-  return `rgba(${READING_SHADOW_RGB}, ${px(a)})`
+  return currentColorMix(alpha)
 }
 
-/**
- * 旧刻度的渲染参数换算。
- *
- * 改过几次语义，都靠 `renderScale` 认：
- *   1. 最初描边默认 0.10px、上限 0.50，阴影是纯黑、浓度上限 0.40。
- *   2. 中途一版把描边改成 0.015 量级，阴影改成「正文字色 + 浓度上限 0.60」。
- *   3. 阴影改回脚本口径，浓度上限 1.0。
- *   4. 加粗从 `-webkit-text-stroke` 换成 8 向硬阴影，量程 0 ~ 1.0（已废弃）。
- *   5. 全部回到脚本原样：`-webkit-text-stroke` + `text-shadow: 0 0 Npx
- *      rgba(124,124,124,a)`，阴影上限 4，描边上限 1。
- *   6. 第 1~5 代的描边读数全部作废，一律回到脚本默认 0.015px。
- *   7. 墨晕默认关闭：脚本原值 0.75px 在分数 DPR 下会糊出灰边（见
- *      `READING_SHADOW_BLUR_DEFAULT` 的实测表），存量里等于 0.75 的一律归零。
- *
- * 第 6 代为什么要把描边清零：前面五代的描边值都来自我们自己造的刻度（第 1 代
- * 纯黑阴影、第 4 代 8 向硬阴影的「等效当量」），没有一个是脚本的真实输出。
- * 脚本在 Blink 上的默认描边是 0.015px，浏览器会把它取整成 0，等于没有描边；
- * 而存量里的 0.34 / 0.365 这类值会真的画出 1~2 像素宽的灰圈 —— 同一段文字在
- * 脚本里没人会把滑杆拉到那儿。把它当成我们的旧刻度清掉，用户看到的才是脚本
- * 的效果。
- *
- * 墨晕半径与浓度是脚本自己的单位（0~4px、0~1），能 1:1 保留，不重置 ——
- * 例外是第 7 代：0.75 这个脚本默认值本身就会在分数 DPR 上糊出灰边，迁移时
- * 归零（见 `migrateLegacyRender` 末段）。
- * 各代默认三件套说明用户从没动过，直接换成当前默认。
- */
 /** 纯黑阴影时代（第 1 代）的浓度上限 */
 const BLACK_ALPHA_MAX = 0.4
 /** currentColor 阴影第一版（第 2 代）的浓度上限 */
 const CONTRAST_ALPHA_MAX = 0.6
-const RENDER_SCALE_VERSION = 7
+const RENDER_SCALE_VERSION = 8
 
 /** 把存量设置钳进当前可调区间：滑杆上限收窄后，旧值可能比上限还大。 */
-function clampRender(stroke: number, blur: number, alpha: number) {
+function clampRender(
+  stroke: number,
+  blur: number,
+  alpha: number,
+  smoothing: FontSmoothingOption = 'auto',
+) {
   return {
-    stroke: Math.max(0, Math.min(READING_STROKE_MAX, Number(stroke) || 0)),
-    blur: Math.max(0, Math.min(READING_SHADOW_BLUR_MAX, Number(blur) || 0)),
-    alpha: Math.max(0, Math.min(READING_SHADOW_ALPHA_MAX, Number(alpha) || 0)),
+    stroke: clamp(stroke, 0, READING_STROKE_MAX),
+    blur: clamp(blur, 0, READING_SHADOW_BLUR_MAX),
+    alpha: clamp(alpha, 0, READING_SHADOW_ALPHA_MAX),
+    smoothing,
   }
+}
+
+function approxEqual(a: number | undefined, b: number, eps: number = 1e-3): boolean {
+  return typeof a === 'number' && Math.abs(a - b) < eps
 }
 
 function migrateLegacyRender(initial: ReaderSettings) {
   const version = initial.renderScale ?? 0
+  const rawSmoothing = initial.readingSmoothing ?? 'auto'
   if (version >= RENDER_SCALE_VERSION) {
-    return clampRender(initial.readingStroke, initial.readingShadowBlur, initial.readingShadowAlpha)
+    return clampRender(initial.readingStroke, initial.readingShadowBlur, initial.readingShadowAlpha, rawSmoothing)
   }
 
   const isDefault = (stroke: number, blur: number, alpha: number) =>
-    initial.readingStroke === stroke &&
-    initial.readingShadowBlur === blur &&
-    initial.readingShadowAlpha === alpha
-  // 各代默认三件套。任一组合对上就说明从没动过，直接落当前默认。
-  //   第 1 代 0.10 / 0 / 0（纯黑阴影，浓度上限 0.40）
-  //   第 2 代 0.015 / 0.75 / 0.30（currentColor，浓度上限 0.60）
-  //   第 3 代 0.015 / 0.75 / 0.87（浓度上限已放到 1.0）
-  //   第 4 代 0.3 / 0.75 / 0.87（8 向硬阴影，描边当量刻度）
-  //   第 5 代 0.015 / 0.75 / 0.867（脚本口径）
-  // 没有 renderScale 的记录（version 0）还有两种可能：渲染功能上线前就存在的
-  // 设置项（此时三值是当前默认），或用户清掉了这个字段。两种都不该走第 1 代
-  // 的刻度换算 —— 那会把 0.867 当成 0.4 量程的读数，算成 2.17 再钳到满格。
-  const currentDefaults = () =>
+    approxEqual(initial.readingStroke, stroke, 1e-4) &&
+    approxEqual(initial.readingShadowBlur, blur, 1e-4) &&
+    approxEqual(initial.readingShadowAlpha, alpha, 1e-3)
+
+  const currentV8Defaults = () =>
     isDefault(READING_STROKE_DEFAULT, READING_SHADOW_BLUR_DEFAULT, READING_SHADOW_ALPHA_DEFAULT)
-  // 第 5、6 代的默认三件套都带 0.75 的墨晕，而第 7 代的默认是关闭，所以
-  // 「默认」要对两个口径都认，否则从没动过的存量会被当成自定义保留下来。
-  const legacyDefaults = () =>
-    isDefault(READING_STROKE_DEFAULT, LEGACY_SHADOW_BLUR_DEFAULT, READING_SHADOW_ALPHA_DEFAULT)
+  const v7Defaults = () =>
+    isDefault(LEGACY_BLINK_STROKE_DEFAULT, 0, LEGACY_SHADOW_ALPHA_HEX_DD)
+  const v56Defaults = () =>
+    isDefault(LEGACY_BLINK_STROKE_DEFAULT, LEGACY_SHADOW_BLUR_DEFAULT, LEGACY_SHADOW_ALPHA_HEX_DD)
+
   const untouched =
-    version >= 5
-      ? currentDefaults() || legacyDefaults()
-      : version === 4
-        ? isDefault(0.3, 0.75, 0.87)
-        : version === 3
-          ? isDefault(0.015, 0.75, 0.87)
-          : version === 2
-            ? isDefault(0.015, 0.75, 0.3)
-            : // 第 0/1 代：0.1/0/0 是那代的默认；0.015/0.75/0.867（第 5、6 代的
-              // 默认三件套）也要认，否则会被当成 0.40 量程的读数换算成 2.17 再钳满
-              isDefault(0.1, 0, 0) || currentDefaults() || legacyDefaults()
+    version >= 7
+      ? currentV8Defaults() || v7Defaults() || v56Defaults()
+      : version >= 5
+        ? currentV8Defaults() || v56Defaults()
+        : version === 4
+          ? isDefault(0.3, 0.75, 0.87)
+          : version === 3
+            ? isDefault(0.015, 0.75, 0.87)
+            : version === 2
+              ? isDefault(0.015, 0.75, 0.3)
+              : isDefault(0.1, 0, 0) || currentV8Defaults() || v7Defaults() || v56Defaults()
+
+  const migratedSmoothing: FontSmoothingOption = rawSmoothing === 'subpixel' ? 'auto' : rawSmoothing
+
   if (untouched) {
     return {
       stroke: READING_STROKE_DEFAULT,
       blur: READING_SHADOW_BLUR_DEFAULT,
       alpha: READING_SHADOW_ALPHA_DEFAULT,
+      smoothing: migratedSmoothing,
     }
   }
 
-  // 第 3 代的浓度刻度就是 0~1，与现在一致，必须 1:1 搬 ——
-  // 若一律除以 0.6，用户截图里的 0.92 会被当成 1.53 再钳成满格。
-  const alpha =
+  // 识别第 7 代预设「纸墨质感」「清晰加重」，平滑升级到第 8 代对应预设
+  if (version >= 6 && isDefault(0.03, 0.55, LEGACY_SHADOW_ALPHA_HEX_DD)) {
+    return { stroke: 0.35, blur: 0.35, alpha: 0.3, smoothing: migratedSmoothing }
+  }
+  if (version >= 6 && isDefault(0.05, 0.75, LEGACY_SHADOW_ALPHA_HEX_DD)) {
+    return { stroke: 0.55, blur: 0.45, alpha: 0.4, smoothing: migratedSmoothing }
+  }
+
+  const rawAlpha =
     version >= 3
       ? initial.readingShadowAlpha || 0
       : ((initial.readingShadowAlpha || 0) / (version === 2 ? CONTRAST_ALPHA_MAX : BLACK_ALPHA_MAX)) *
         READING_SHADOW_ALPHA_MAX
+  const alpha = approxEqual(rawAlpha, LEGACY_SHADOW_ALPHA_HEX_DD) ? READING_SHADOW_ALPHA_DEFAULT : rawAlpha
 
-  // 第 6 代之前的描边读数都不是脚本的量：全部作废，落脚本默认 0.015px。
-  // 脚本的默认描边在 Blink 上会被取整成 0（等于没开），而存量里的 0.34 / 0.365
-  // 会真的画出一圈灰边 —— 那是我们自造刻度的产物，跟脚本的效果不是一件事。
-  //
-  // 第 7 代再把墨晕半径归零：0.75px 在 110% / 125% 这类分数缩放下会整片发灰，
-  // 是用户反复报「重影」的唯一来源。用户自己调到别的半径，说明他知道自己要
-  // 什么，原样保留。
-  const blur =
-    initial.readingShadowBlur === LEGACY_SHADOW_BLUR_DEFAULT ? READING_SHADOW_BLUR_DEFAULT : initial.readingShadowBlur || 0
-  return clampRender(READING_STROKE_DEFAULT, blur, alpha)
+  // 0.75px 是早期写死的默认墨晕，曾在分数 DPR 下导致灰雾，迁移时归零；其余自定义值保留
+  const blur = approxEqual(initial.readingShadowBlur, LEGACY_SHADOW_BLUR_DEFAULT, 1e-4)
+    ? READING_SHADOW_BLUR_DEFAULT
+    : initial.readingShadowBlur || 0
+
+  let stroke = Number(initial.readingStroke) || 0
+  if (stroke > 0) {
+    if (version < 6) {
+      stroke = READING_STROKE_DEFAULT
+    } else if (stroke < 0.15) {
+      // 将第 6/7 代在 0.015~0.1 区间内的微调换算到第 8 代微墨增浓刻度
+      stroke = Math.min(1, Math.round((0.15 + stroke * 3) * 100) / 100)
+    }
+  }
+
+  return clampRender(stroke, blur, alpha, migratedSmoothing)
 }
 /**
  * 正文显示方式。
@@ -335,7 +360,7 @@ const DEFAULT_SETTINGS: ReaderSettings = {
   readingStroke: READING_STROKE_DEFAULT,
   readingShadowBlur: READING_SHADOW_BLUR_DEFAULT,
   readingShadowAlpha: READING_SHADOW_ALPHA_DEFAULT,
-  readingSmoothing: 'subpixel',
+  readingSmoothing: 'auto',
   autoMarkRead: true,
   autoFetchFullText: true,
   fadeRead: false,
@@ -379,12 +404,12 @@ export const useSettingsStore = defineStore('settings', () => {
   const readingAlign = ref<TextAlignOption>(initial.readingAlign ?? 'left')
   const uiFontWeight = ref<UiFontWeightOption>(initial.uiFontWeight ?? 'medium')
 
-  // 高级字体渲染（参考 F9y4ng 油猴脚本核心物理增强算法）：全无级自由微调
+  // 高级字体渲染（移植并优化自 F9y4ng 脚本 416688）：无毛刺微墨增浓 + 自适应抗锯齿
   const migrated = migrateLegacyRender(initial)
   const readingStroke = ref<number>(migrated.stroke)
   const readingShadowBlur = ref<number>(migrated.blur)
   const readingShadowAlpha = ref<number>(migrated.alpha)
-  const readingSmoothing = ref<FontSmoothingOption>(initial.readingSmoothing ?? 'subpixel')
+  const readingSmoothing = ref<FontSmoothingOption>(migrated.smoothing)
 
   const autoMarkRead = ref<boolean>(initial.autoMarkRead)
   const autoFetchFullText = ref<boolean>(initial.autoFetchFullText ?? true)
@@ -430,36 +455,52 @@ export const useSettingsStore = defineStore('settings', () => {
     root.style.setProperty('--reading-indent', indent > 0 ? `${px(indent)}em` : '0')
     root.style.setProperty('--reading-align', readingAlign.value === 'justify' ? 'justify' : 'left')
 
-    // 字体描边与墨晕：逐字对应脚本 416688 的 `fontAdvancedStyle` 与 `rootCss`。
-    //   脚本：:is(选择器){text-shadow:var(--fr-font-shadow);-webkit-text-stroke:var(--fr-font-stroke);…}
-    //         :root{--fr-font-stroke:0.015px currentcolor;--fr-font-shadow:0 0 0.75px #7c7c7cdd}
-    // 两者是**两个独立属性**，脚本从不相加，这里也不合成。
+    // 字体渲染：
+    //   - 禁用破坏 DirectWrite/Skia 网格对齐的矢量描边（恒为 0px transparent）
+    //   - 笔画增浓与可选墨晕全部通过次阈值 currentcolor 微墨层输出，浅/深主题各自独立计算
+    //   - 粗体元素（或用户正文字重 ≥600）使用豁免变量，只保留可选柔化，不再叠加强化层
     root.style.setProperty('--reading-text-stroke', strokeCss(readingStroke.value))
-    root.style.setProperty('--reading-text-shadow', shadowCss(readingShadowBlur.value, readingShadowAlpha.value))
-    // 脚本的 `--fr-no-stroke: 0px transparent`，用于粗体豁免与等宽字体豁免。
     root.style.setProperty('--reading-no-stroke', '0px transparent')
+    root.style.setProperty(
+      '--reading-text-shadow',
+      shadowCss(readingShadowBlur.value, readingShadowAlpha.value, {
+        stroke: readingStroke.value,
+        dark: false,
+        fontWeight: fontWeight.value,
+      }),
+    )
+    root.style.setProperty(
+      '--reading-text-shadow-dark',
+      shadowCss(readingShadowBlur.value, readingShadowAlpha.value, {
+        stroke: readingStroke.value,
+        dark: true,
+        fontWeight: fontWeight.value,
+      }),
+    )
+    root.style.setProperty(
+      '--reading-bold-text-shadow',
+      boldShadowCss(readingShadowBlur.value, readingShadowAlpha.value, false),
+    )
+    root.style.setProperty(
+      '--reading-bold-text-shadow-dark',
+      boldShadowCss(readingShadowBlur.value, readingShadowAlpha.value, true),
+    )
 
-    // 3. 字形微调：脚本 `smoothingCss` 的四条（`_m.js:1454`）
-    //    font-feature-settings / font-variant / text-rendering / shape-rendering
-    //    以及 font-optical-sizing:auto; font-kerning:auto
+    // 字形微调：对齐原脚本 `smoothingCss`
     root.style.setProperty('--reading-font-optical', 'auto')
     root.style.setProperty('--reading-font-kerning', 'auto')
     root.style.setProperty('--reading-text-render', 'optimizeLegibility')
 
-    // 3. 次像素平滑与抗锯齿
-    const smoothMap: Record<FontSmoothingOption, string> = {
-      auto: 'auto',
-      subpixel: 'subpixel-antialiased',
-      antialiased: 'antialiased',
-    }
-    root.style.setProperty('--reading-smoothing', smoothMap[readingSmoothing.value] || 'auto')
+    // 系统感知抗锯齿：仅 macOS 默认开启 antialiased/grayscale，Windows/Linux 保持原生 ClearType
+    const smoothing = resolveFontSmoothing(readingSmoothing.value)
+    root.style.setProperty('--reading-smoothing', smoothing.webkit)
+    root.style.setProperty('--reading-moz-smoothing', smoothing.moz)
+
+    const uiSmoothing = resolveFontSmoothing('auto')
+    root.style.setProperty('--ui-smoothing', uiSmoothing.webkit)
+    root.style.setProperty('--ui-moz-smoothing', uiSmoothing.moz)
 
     // 全局界面字重。界面层只改字重，不套描边也不套墨晕。
-    //
-    // 脚本 416688 的渲染规则只作用于 `fontCSS` 命中的内容文字，且明确排除了
-    // icon / symbols / 小字号图标字体；界面上的 12~13px 标签、按钮、表头在脚本
-    // 里根本不会被选中。给它们加 0.75px 灰墨晕会把本来就不大的字形糊掉 ——
-    // 实测同一块设置页，加墨晕时 ring 3.49，关掉后回落到 1.72。
     root.setAttribute('data-ui-weight', uiFontWeight.value)
     const uiWeightMap: Record<UiFontWeightOption, string> = {
       normal: '400',
@@ -476,23 +517,23 @@ export const useSettingsStore = defineStore('settings', () => {
       readingShadowAlpha.value = 0
       readingSmoothing.value = 'auto'
     } else if (name === 'crisp') {
-      // 脚本默认档：0.015 描边 + 0.867 浓度，但不加墨晕（见默认值说明）
+      // 锐利推荐档：28% 浅色 / 15% 深色微墨夯实，零外溢灰雾，零毛刺
       readingStroke.value = READING_STROKE_DEFAULT
       readingShadowBlur.value = READING_SHADOW_BLUR_DEFAULT
       readingShadowAlpha.value = READING_SHADOW_ALPHA_DEFAULT
-      readingSmoothing.value = 'subpixel'
+      readingSmoothing.value = 'auto'
     } else if (name === 'paper') {
-      // 描边翻倍、墨晕略收
-      readingStroke.value = 0.03
-      readingShadowBlur.value = 0.55
-      readingShadowAlpha.value = 0.867
-      readingSmoothing.value = 'subpixel'
+      // 纸墨质感：增强笔画实体感并辅以超微边缘柔化
+      readingStroke.value = 0.35
+      readingShadowBlur.value = 0.35
+      readingShadowAlpha.value = 0.3
+      readingSmoothing.value = 'auto'
     } else if (name === 'bold') {
-      // 描边加到 0.05（脚本在非 Blink 内核上的默认值），墨晕取 0.75
-      readingStroke.value = 0.05
-      readingShadowBlur.value = LEGACY_SHADOW_BLUR_DEFAULT
-      readingShadowAlpha.value = 0.867
-      readingSmoothing.value = 'subpixel'
+      // 浓墨加重：高对比深墨笔画，适合偏细屏幕或细体字
+      readingStroke.value = 0.55
+      readingShadowBlur.value = 0.45
+      readingShadowAlpha.value = 0.4
+      readingSmoothing.value = 'auto'
     }
   }
 

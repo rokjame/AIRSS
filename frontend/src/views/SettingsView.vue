@@ -57,7 +57,7 @@ import {
 
 import PageHeader from '@/components/PageHeader.vue'
 import ModeIllustrations from '@/components/illustrations/ModeIllustrations.vue'
-import { buildCustomFontStack, ensureWebFontLoaded } from '@/utils/font'
+import { buildCustomFontStack, detectInstalledFonts, ensureWebFontLoaded } from '@/utils/font'
 import {
   api,
   ApiError,
@@ -75,10 +75,12 @@ import {
 } from '@/api'
 import { useFeedStore } from '@/stores/feed'
 import { useSessionStore } from '@/stores/session'
-import { THEME_STYLES } from '@/design/tokens'
+import { readerFontStacks, THEME_STYLES } from '@/design/tokens'
 import { resetMediaCacheFlag } from '@/utils/mediaProxy'
 import {
   useSettingsStore,
+  boldShadowCss,
+  resolveFontSmoothing,
   shadowCss,
   strokeCss,
   READING_STROKE_MAX,
@@ -186,18 +188,27 @@ async function detectLocalFonts() {
       if (families.length > 0) {
         customFontSuggestions.value = Array.from(new Set([...families, ...customFontSuggestions.value]))
         message.success(`成功探测并导入 ${families.length} 款本机系统字体！可在下拉框中直接选择`)
-      } else {
-        message.info('未检测到额外的本机字体，已为您加载内置全平台字体库')
+        return
       }
     } catch (err: any) {
       if (err?.name === 'NotAllowedError') {
+        const detected = detectInstalledFonts()
+        if (detected.length > 0) {
+          customFontSuggestions.value = Array.from(new Set([...detected, ...customFontSuggestions.value]))
+          message.info(`权限被拒，已通过 Canvas 探测出 ${detected.length} 款已安装中文字体`)
+          return
+        }
         message.warning('您拒绝了系统字体访问权限，已为您呈现内置主流字体列表')
-      } else {
-        message.info('当前浏览器环境暂未开放 queryLocalFonts，已为您准备好内置全平台主流字体')
+        return
       }
     } finally {
       detectingFonts.value = false
     }
+  }
+  const detected = detectInstalledFonts()
+  if (detected.length > 0) {
+    customFontSuggestions.value = Array.from(new Set([...detected, ...customFontSuggestions.value]))
+    message.success(`已通过字体渲染指纹探测出 ${detected.length} 款已装系统字体`)
   } else {
     message.info('当前浏览器不支持直接读取系统字体目录，已为您准备好 20+ 款内置跨平台字体库')
   }
@@ -247,16 +258,16 @@ const uiWeightOptions: { label: string; value: UiFontWeightOption; desc: string 
 ]
 
 const fontSmoothingOptions: { label: string; value: FontSmoothingOption }[] = [
-  { label: '系统默认', value: 'auto' },
-  { label: '次像素平滑 (Subpixel ClearType)', value: 'subpixel' },
+  { label: '系统智能 (自动)', value: 'auto' },
+  { label: '次像素平滑 (Subpixel)', value: 'subpixel' },
   { label: '灰度平滑 (Antialiased)', value: 'antialiased' },
 ]
 
 const renderPresets = [
-  { id: 'clean', name: '标准原生', desc: '无描边 · 无墨晕 · 系统原生平滑' },
-  { id: 'crisp', name: '脚本默认', desc: '0.015px 描边 · 无墨晕' },
-  { id: 'paper', name: '纸墨质感', desc: '0.03px 描边 · 0.55px 墨晕' },
-  { id: 'bold', name: '清晰加重', desc: '0.05px 描边 · 0.75px 墨晕' },
+  { id: 'clean', name: '标准原生', desc: '零增浓 · 零墨晕 · 原生锐利渲染' },
+  { id: 'crisp', name: '锐利推荐', desc: '0.20 微墨夯实 · 无灰雾 · 零毛刺' },
+  { id: 'paper', name: '纸墨质感', desc: '0.35 墨重 · 0.35px 自适应柔化' },
+  { id: 'bold', name: '浓墨加重', desc: '0.55 墨重 · 0.45px 饱满读感' },
 ] as const
 
 const chineseVariantOptions = [
@@ -274,19 +285,16 @@ const languageOptions = [
   { label: 'Deutsch (de)', value: 'Deutsch' },
 ]
 
-// 实时排版预览计算属性：确保每一个滑块与下拉调整 100% 精确映射呈现
+// 实时排版预览计算属性：确保与 ArticleReader 共用同一字体栈与无毛刺渲染输出
 const previewFontFamily = computed(() => {
-  if (settings.fontFamily === 'serif') return 'Georgia, Cambria, Songti SC, STSong, serif'
   if (settings.fontFamily === 'kaiti') {
     ensureWebFontLoaded('kaiti')
-    return '"LXGW WenKai", "LXGW WenKai Screen", "霞鹜文楷", "STKaiti", "KaiTi", "楷体", serif'
   }
-  if (settings.fontFamily === 'mono') return 'ui-monospace, Cascadia Code, Menlo, monospace'
   if (settings.fontFamily === 'custom' && settings.customFont.trim()) {
     ensureWebFontLoaded(settings.customFont)
     return buildCustomFontStack(settings.customFont)
   }
-  return 'inherit'
+  return readerFontStacks[settings.fontFamily] || readerFontStacks.sans
 })
 
 const previewLetterSpacing = computed(() => {
@@ -299,9 +307,18 @@ const previewLetterSpacing = computed(() => {
   return map[settings.letterSpacing] || '0'
 })
 
-const previewTextShadow = computed(() => shadowCss(settings.readingShadowBlur, settings.readingShadowAlpha))
+const previewTextShadow = computed(() =>
+  shadowCss(settings.readingShadowBlur, settings.readingShadowAlpha, {
+    stroke: settings.readingStroke,
+    dark: themeStore.isDark,
+    fontWeight: settings.fontWeight,
+  }),
+)
 
-/** 描边值，与脚本的 `--fr-font-stroke` 同口径，直接喂给 `-webkit-text-stroke`。 */
+const previewBoldShadow = computed(() =>
+  boldShadowCss(settings.readingShadowBlur, settings.readingShadowAlpha, themeStore.isDark),
+)
+
 const previewThicken = computed(() => strokeCss(settings.readingStroke))
 
 /** 首行缩进与对齐；与 `applyReaderStyles()` 写进 CSS 变量的口径保持一致。 */
@@ -312,11 +329,7 @@ const previewIndent = computed(() => {
 
 const previewAlign = computed(() => (settings.readingAlign === 'justify' ? 'justify' : 'left'))
 
-const previewSmoothing = computed(() => {
-  if (settings.readingSmoothing === 'subpixel') return 'subpixel-antialiased'
-  if (settings.readingSmoothing === 'antialiased') return 'antialiased'
-  return 'auto'
-})
+const previewSmoothing = computed(() => resolveFontSmoothing(settings.readingSmoothing))
 
 const previewTextStyle = computed<CSSProperties>(() => ({
   fontSize: `${settings.fontSize}px`,
@@ -324,10 +337,10 @@ const previewTextStyle = computed<CSSProperties>(() => ({
   fontWeight: String(settings.fontWeight),
   letterSpacing: previewLetterSpacing.value,
   fontFamily: previewFontFamily.value,
-  // 描边与墨晕是脚本的两个独立属性，与 ArticleReader 写法一致
   WebkitTextStroke: previewThicken.value,
   textShadow: previewTextShadow.value,
-  WebkitFontSmoothing: previewSmoothing.value,
+  WebkitFontSmoothing: previewSmoothing.value.webkit,
+  MozOsxFontSmoothing: previewSmoothing.value.moz,
   textRendering: 'optimizeLegibility',
   fontKerning: 'auto',
   fontOpticalSizing: 'auto',
@@ -336,9 +349,7 @@ const previewTextStyle = computed<CSSProperties>(() => ({
 }))
 
 /**
- * 预览标题套的是「粗体豁免」：脚本给字重 ≥600 的元素写
- * `-webkit-text-stroke: 0px transparent`（`--fr-fix-stroke`），墨晕保留。
- * 所以标题这里也要这样写，否则预览与真实阅读页不一致。
+ * 预览标题套用粗体豁免：只保留可选墨晕，豁免微墨增浓层，与阅读正文一致。
  */
 const previewHeadingStyle = computed<CSSProperties>(() => ({
   fontSize: `${Math.round(settings.fontSize * 1.25)}px`,
@@ -347,8 +358,9 @@ const previewHeadingStyle = computed<CSSProperties>(() => ({
   letterSpacing: previewLetterSpacing.value,
   fontFamily: previewFontFamily.value,
   WebkitTextStroke: '0px transparent',
-  textShadow: previewTextShadow.value,
-  WebkitFontSmoothing: previewSmoothing.value,
+  textShadow: previewBoldShadow.value,
+  WebkitFontSmoothing: previewSmoothing.value.webkit,
+  MozOsxFontSmoothing: previewSmoothing.value.moz,
   textRendering: 'optimizeLegibility',
   fontKerning: 'auto',
   fontOpticalSizing: 'auto',
@@ -1095,23 +1107,23 @@ onMounted(() => {
         <div class="mx-auto max-w-4xl space-y-6">
           <!-- 1. 阅读排版：彻底模块化重构，建立清晰边界感与专业无级渲染引擎 -->
           <div v-show="activeTab === 'reading'" class="space-y-6">
-            <!-- 置顶吸顶固定：排版与渲染效果实时预览 (不随滚动移出视野，实时反映一切调整) -->
+            <!-- 置顶吸顶固定：排版与渲染效果实时预览 (不透明实底、无合成层模糊，保证原生次像素精度) -->
             <section
-              class="sticky top-0 z-30 rounded-2xl border-2 border-[var(--primary-color)]/35 bg-[var(--bg-surface-raised)]/96 backdrop-blur-md p-4 sm:p-5 shadow-md space-y-3"
+              class="sticky top-0 z-30 rounded-2xl border-2 border-[var(--primary-color)]/35 bg-[var(--bg-surface-raised)] p-4 sm:p-5 shadow-md space-y-3"
             >
               <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2.5">
                 <div class="flex items-center gap-2">
                   <span class="size-2 rounded-full bg-[var(--primary-color)] animate-pulse"></span>
-                  <h3 class="text-xs sm:text-sm font-bold text-[var(--text-primary)]">排版与渲染实时预览</h3>
+                  <h3 class="text-xs sm:text-sm font-bold text-[var(--text-primary)]">排版与渲染效果实时预览</h3>
                   <span class="text-[10px] px-2 py-0.5 rounded-full bg-[var(--primary-color)]/10 text-[var(--primary-color)] font-semibold">置顶固定 · 实时预览</span>
                 </div>
                 <!-- 实时渲染参数矩阵指示胶囊 -->
                 <div class="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
                   <span class="px-2 py-0.5 rounded-md bg-[var(--bg-surface-sunken)] text-[var(--text-secondary)] border border-[var(--border-subtle)]">
-                    描边 <strong class="text-[var(--primary-color)]">{{ settings.readingStroke.toFixed(3) }}px</strong>
+                    增浓 <strong class="text-[var(--primary-color)]">{{ Math.round(settings.readingStroke * 100) }}%</strong>
                   </span>
                   <span class="px-2 py-0.5 rounded-md bg-[var(--bg-surface-sunken)] text-[var(--text-secondary)] border border-[var(--border-subtle)]">
-                    阴影 <strong class="text-[var(--primary-color)]">{{ settings.readingShadowBlur.toFixed(2) }}px @ {{ Math.round(settings.readingShadowAlpha * 100) }}%</strong>
+                    墨晕 <strong class="text-[var(--primary-color)]">{{ settings.readingShadowBlur.toFixed(2) }}px @ {{ Math.round(settings.readingShadowAlpha * 100) }}%</strong>
                   </span>
                   <span class="px-2 py-0.5 rounded-md bg-[var(--bg-surface-sunken)] text-[var(--text-secondary)] border border-[var(--border-subtle)]">
                     {{ settings.fontSize }}px / 字重 {{ settings.fontWeight }} / 行高 {{ settings.lineHeight }}x
@@ -1122,25 +1134,22 @@ onMounted(() => {
                 </div>
               </div>
 
-              <!-- 模拟真实阅读正文区域：容器控制栏宽与滚动，文字直接绑定完整排版参数 -->
+              <!-- 模拟真实阅读正文区域：去除透明/transition 以防止滑杆拖动时产生合成模糊 -->
               <div
-                class="rounded-xl border border-[var(--border-subtle)] p-4 sm:p-5 bg-[var(--bg-surface)] text-[var(--text-primary)] transition-all duration-150 shadow-2xs overflow-hidden max-h-56 overflow-y-auto"
+                class="rounded-xl border border-[var(--border-subtle)] p-4 sm:p-5 bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs overflow-hidden max-h-56 overflow-y-auto"
               >
-                <div
-                  class="transition-all duration-150"
-                  :style="{ maxWidth: `${settings.measure}ch` }"
-                >
+                <div :style="{ maxWidth: `${settings.measure}ch` }">
                   <div class="text-[11px] text-[var(--primary-color)] font-bold tracking-wide uppercase mb-1.5 flex items-center gap-1.5 select-none">
                     <span>正文排版与渲染效果实时预览</span>
                   </div>
                   <h4
-                    class="mb-2 leading-snug transition-all duration-150 text-[var(--text-primary)]"
+                    class="mb-2 leading-snug text-[var(--text-primary)]"
                     :style="previewHeadingStyle"
                   >
                     优质阅读源于对文字排版与渲染细节的专注
                   </h4>
                   <p
-                    class="text-[var(--text-secondary)] transition-all duration-150"
+                    class="text-[var(--text-secondary)]"
                     :style="{
                       ...previewTextStyle,
                       marginBottom: `${settings.paragraphSpacing * 0.75}em`,
@@ -1149,10 +1158,10 @@ onMounted(() => {
                     好的排版让内容自然呼吸。通过调整字号、粗细、行距与字间距，正文字迹清晰挺拔，适合在不同显示设备上长时间舒适阅读。
                   </p>
                   <p
-                    class="text-[var(--text-secondary)] transition-all duration-150"
+                    class="text-[var(--text-secondary)]"
                     :style="previewTextStyle"
                   >
-                    当前描边 {{ settings.readingStroke.toFixed(3) }}px、墨晕 {{ settings.readingShadowBlur.toFixed(2) }}px，可有效改善高分屏及 Windows / Chromium 浏览器环境下字体发虚、偏细的问题，呈现沉稳温润的阅读质感。
+                    当前微墨增浓 {{ Math.round(settings.readingStroke * 100) }}%、墨晕 {{ settings.readingShadowBlur.toFixed(2) }}px，采用无毛刺次阈值渲染与自适应浅深背景校正，呈现沉稳温润的阅读质感。
                   </p>
                 </div>
               </div>
@@ -1357,10 +1366,10 @@ onMounted(() => {
                   <div>
                     <div class="flex items-center gap-2">
                       <h3 class="text-sm font-bold text-[var(--text-primary)]">字体渲染与清晰度增强</h3>
-                      <span class="text-[10px] px-2 py-0.5 rounded-full bg-[var(--primary-color)]/10 text-[var(--primary-color)] font-semibold border border-[var(--primary-color)]/20">字体描边与墨晕</span>
+                      <span class="text-[10px] px-2 py-0.5 rounded-full bg-[var(--primary-color)]/10 text-[var(--primary-color)] font-semibold border border-[var(--primary-color)]/20">次阈值微墨增强</span>
                     </div>
                     <p class="text-xs text-[var(--text-muted)] mt-0.5">
-                      微调文本描边与次像素平滑，优化 Windows 与浏览器环境下字体偏细、发虚问题，提升阅读清晰度
+                      采用无毛刺次阈值微墨与平台感知抗锯齿算法，优化 Windows / macOS 高分屏字体偏细、锯齿及暗色泛灰问题
                     </p>
                   </div>
                 </div>
@@ -1380,9 +1389,9 @@ onMounted(() => {
                     class="flex flex-col items-start p-2.5 rounded-xl border text-left transition-all duration-150 cursor-pointer"
                     :class="
                       (preset.id === 'clean' && settings.readingStroke === 0 && settings.readingShadowBlur === 0) ||
-                      (preset.id === 'crisp' && settings.readingStroke === 0.015 && settings.readingShadowBlur === 0) ||
-                      (preset.id === 'paper' && settings.readingStroke === 0.03 && settings.readingShadowBlur === 0.55) ||
-                      (preset.id === 'bold' && settings.readingStroke === 0.05 && settings.readingShadowBlur === 0.75)
+                      (preset.id === 'crisp' && settings.readingStroke === 0.2 && settings.readingShadowBlur === 0) ||
+                      (preset.id === 'paper' && settings.readingStroke === 0.35 && settings.readingShadowBlur === 0.35) ||
+                      (preset.id === 'bold' && settings.readingStroke === 0.55 && settings.readingShadowBlur === 0.45)
                         ? 'border-[var(--primary-color)] bg-[var(--primary-color)]/8 ring-1 ring-[var(--primary-color)] shadow-2xs font-bold'
                         : 'border-[var(--border-subtle)] bg-[var(--bg-surface-sunken)] hover:border-slate-300 dark:hover:border-slate-700'
                     "
@@ -1396,54 +1405,52 @@ onMounted(() => {
 
               <!-- 核心渲染微调滑块组 -->
               <div class="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-5 pt-3 border-t border-[var(--border-subtle)]">
-                <!-- 1. 字体描边粗细 (Font Stroke) — 与脚本同名同量程 -->
+                <!-- 1. 笔画增浓强度 (Ink Weight) -->
                 <div class="space-y-1">
                   <div class="flex justify-between items-center text-xs">
                     <div>
-                      <span class="text-[var(--text-secondary)] font-semibold">字体描边粗细 (Font Stroke)</span>
-                      <p class="text-[10px] text-[var(--text-muted)]">浏览器原生 -webkit-text-stroke，改善字体偏细发虚</p>
+                      <span class="text-[var(--text-secondary)] font-semibold">笔画增浓强度 (Ink Weight)</span>
+                      <p class="text-[10px] text-[var(--text-muted)]">次阈值原地夯实笔画核心，无描边毛刺，粗体自动豁免</p>
                     </div>
                     <span class="font-mono text-[var(--primary-color)] font-bold px-2 py-0.5 rounded-md bg-[var(--primary-color)]/10 text-[11px] shrink-0">
-                      {{ settings.readingStroke.toFixed(3) }}px
+                      {{ Math.round(settings.readingStroke * 100) }}%
                     </span>
                   </div>
-                  <!-- 量程与脚本一致：min=0 max=1 step=0.001 -->
                   <a-slider
                     v-model:value="settings.readingStroke"
                     :min="0"
                     :max="READING_STROKE_MAX"
-                    :step="0.001"
-                    :marks="{ 0: '关闭', 0.25: '0.25px', 0.5: '0.5px', 1.0: '1px' }"
+                    :step="0.01"
+                    :marks="{ 0: '关闭', 0.2: '推荐', 0.5: '50%', 1.0: '100%' }"
                   />
                 </div>
 
-                <!-- 2. 字体阴影大小 (Font Shadow) — 与脚本同名同量程 -->
+                <!-- 2. 墨晕柔和半径 (Ink Bloom) -->
                 <div class="space-y-1">
                   <div class="flex justify-between items-center text-xs">
                     <div>
-                      <span class="text-[var(--text-secondary)] font-semibold">字体阴影大小 (Font Shadow)</span>
-                      <p class="text-[10px] text-[var(--text-muted)]">墨晕弥散程度，拉到 0 则关闭</p>
+                      <span class="text-[var(--text-secondary)] font-semibold">边缘墨晕半径 (Ink Bloom)</span>
+                      <p class="text-[10px] text-[var(--text-muted)]">自适应前景色柔化边缘（深色无灰雾），拉到 0 关闭</p>
                     </div>
                     <span class="font-mono text-[var(--primary-color)] font-bold px-2 py-0.5 rounded-md bg-[var(--primary-color)]/10 text-[11px] shrink-0">
                       {{ settings.readingShadowBlur.toFixed(2) }}px
                     </span>
                   </div>
-                  <!-- 量程与脚本一致：min=0 max=4 step=0.01 -->
                   <a-slider
                     v-model:value="settings.readingShadowBlur"
                     :min="0"
                     :max="READING_SHADOW_BLUR_MAX"
                     :step="0.01"
-                    :marks="{ 0: '关闭', 1: '1px', 2: '2px', 4: '4px' }"
+                    :marks="{ 0: '关闭', 0.45: '微柔', 1.5: '1.5px', 4: '4px' }"
                   />
                 </div>
 
-                <!-- 3. 阴影浓度 (Opacity) -->
+                <!-- 3. 墨晕浓度 (Bloom Opacity) -->
                 <div class="space-y-1">
                   <div class="flex justify-between items-center text-xs">
                     <div>
-                      <span class="text-[var(--text-secondary)] font-semibold">字体阴影不透明度 (Shadow Opacity)</span>
-                      <p class="text-[10px] text-[var(--text-muted)]">脚本 #7C7C7CDD 的 alpha 通道，只柔化边缘</p>
+                      <span class="text-[var(--text-secondary)] font-semibold">墨晕浓度 (Bloom Opacity)</span>
+                      <p class="text-[10px] text-[var(--text-muted)]">仅作用于开启的墨晕半径，随主题浅深自动校正</p>
                     </div>
                     <span class="font-mono text-[var(--primary-color)] font-bold px-2 py-0.5 rounded-md bg-[var(--primary-color)]/10 text-[11px] shrink-0">
                       {{ Math.round(settings.readingShadowAlpha * 100) }}%
@@ -1473,7 +1480,7 @@ onMounted(() => {
                       {{ opt.label.split(' ')[0] }}
                     </button>
                   </div>
-                  <div class="text-[11px] text-[var(--text-muted)]">针对 LCD 屏 ClearType 次像素渲染优化，文字边缘更锐利平滑</div>
+                  <div class="text-[11px] text-[var(--text-muted)]">系统智能模式会在 macOS 启用灰度抗锯齿，Windows 保留原生 ClearType</div>
                 </div>
               </div>
 

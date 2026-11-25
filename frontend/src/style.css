@@ -45,14 +45,19 @@
 :root {
   color-scheme: light;
 
-  --font-sans: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont,
-    'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI',
-    'Microsoft YaHei', sans-serif;
-  --font-serif: 'Iowan Old Style', 'Palatino Linotype', Georgia, 'Songti SC',
-    'STSong', 'Source Han Serif SC', serif;
-  --font-display: 'Plus Jakarta Sans', 'Outfit', -apple-system, BlinkMacSystemFont,
-    'PingFang SC', 'Microsoft YaHei UI', sans-serif;
-  --font-mono: ui-monospace, 'SFMono-Regular', 'Cascadia Code', Menlo, Consolas, monospace;
+  --font-sans: 'PingFang SC', 'Microsoft YaHei UI', 'Hiragino Sans GB', 'Microsoft YaHei',
+    'Source Han Sans SC', 'Noto Sans CJK SC', system-ui, -apple-system, BlinkMacSystemFont,
+    'Segoe UI', sans-serif;
+  --font-serif: 'Source Han Serif SC', 'Noto Serif CJK SC', '思源宋体', 'Songti SC',
+    'STSong', 'Iowan Old Style', 'Palatino Linotype', Georgia, 'FangSong', 'SimSun', serif;
+  --font-display: 'PingFang SC', 'Microsoft YaHei UI', 'Hiragino Sans GB', 'Microsoft YaHei',
+    'Source Han Sans SC', 'Noto Sans CJK SC', system-ui, -apple-system, BlinkMacSystemFont,
+    'Segoe UI', sans-serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas,
+    'Liberation Mono', monospace;
+
+  --reading-active-shadow: var(--reading-text-shadow, none);
+  --reading-active-bold-shadow: var(--reading-bold-text-shadow, none);
 
   --ease-spring: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-snappy: cubic-bezier(0.16, 1, 0.3, 1);
@@ -91,6 +96,9 @@
 html.dark {
   color-scheme: dark;
 
+  --reading-active-shadow: var(--reading-text-shadow-dark, var(--reading-text-shadow, none));
+  --reading-active-bold-shadow: var(--reading-bold-text-shadow-dark, var(--reading-bold-text-shadow, none));
+
   --bg-surface: #0b0f19;
   --bg-surface-raised: #131b2e;
   --bg-surface-sunken: #0e1524;
@@ -120,9 +128,9 @@ body {
   font-size: 1rem;
   font-weight: var(--ui-font-weight, 450);
   line-height: 1.55;
-  /* 不给 -webkit-font-smoothing：Windows 上它会把笔画抹细发虚（实测改这个
-     属性像素完全不变，真正起作用的是下面的 kerning / optical-sizing）。
-     油猴脚本同样只在 macOS 上给 antialiased / grayscale。 */
+  /* 抗锯齿平滑跟随平台感知变量（macOS 为 antialiased/grayscale，Windows 为原生 ClearType） */
+  -webkit-font-smoothing: var(--ui-smoothing, auto);
+  -moz-osx-font-smoothing: var(--ui-moz-smoothing, auto);
   text-rendering: optimizeLegibility;
   font-kerning: normal;
   font-optical-sizing: auto;
@@ -175,12 +183,8 @@ html[data-ui-weight="semibold"] .ant-typography {
   text-shadow: none;
 }
 
-/* 粗体豁免描边，与脚本 `makeBoldFixCss` 同一写法：
-     .ultimate-bold-correct,[ultimate-bold-correct]{
-       font-synthesis:weight style!important;
-       -webkit-text-stroke:var(--fr-fix-stroke)!important;
-     }
-   字重 ≥600 时字形本来就厚，再描边只会糊成一团；墨晕保留。 */
+/* 粗体豁免增浓与描边（对应脚本 `UltimateBoldProcessor` 规则）：
+   字重 ≥600 时字形本来就厚，再描边/增浓只会糊成一团。 */
 html[data-ui-weight] h1,
 html[data-ui-weight] h2,
 html[data-ui-weight] h3,
@@ -188,7 +192,12 @@ html[data-ui-weight] h4,
 html[data-ui-weight] h5,
 html[data-ui-weight] h6,
 html[data-ui-weight] b,
-html[data-ui-weight] strong {
+html[data-ui-weight] strong,
+html[data-ui-weight] th,
+html[data-ui-weight] dt,
+html[data-ui-weight] summary,
+html[data-ui-weight] [data-fr-bold],
+html[data-ui-weight] [ultimate-bold-correct] {
   font-synthesis: weight style;
   -webkit-text-stroke: var(--reading-no-stroke, 0px transparent);
 }

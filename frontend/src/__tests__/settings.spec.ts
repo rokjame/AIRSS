@@ -1,6 +1,15 @@
 import { setActivePinia, createPinia } from 'pinia'
 import { beforeEach, describe, expect, it } from 'vitest'
-import { useSettingsStore } from '../stores/settings'
+import {
+  boldShadowCss,
+  READING_SHADOW_ALPHA_DEFAULT,
+  READING_SHADOW_BLUR_DEFAULT,
+  READING_STROKE_DEFAULT,
+  resolveFontSmoothing,
+  shadowCss,
+  strokeCss,
+  useSettingsStore,
+} from '../stores/settings'
 
 describe('useSettingsStore', () => {
   beforeEach(() => {
@@ -111,31 +120,58 @@ describe('useSettingsStore', () => {
     expect(document.documentElement.style.getPropertyValue('--reading-indent')).toBe('4em')
   })
 
-  it('描边与墨晕写成两个独立变量，与脚本的输出格式逐字一致', () => {
+  it('默认采用零毛刺次阈值微墨渲染与浅深主题双通道变量', () => {
     const settings = useSettingsStore()
-    // 描边 0.015px 是脚本在 Blink 上的默认；墨晕默认关闭，见
-    // READING_SHADOW_BLUR_DEFAULT 的说明（0.75px 在分数 DPR 下会糊出灰边）
-    expect(settings.readingStroke).toBe(0.015)
-    expect(settings.readingShadowBlur).toBe(0)
-    expect(settings.readingShadowAlpha).toBeCloseTo(0xdd / 0xff, 6)
+    expect(settings.readingStroke).toBe(READING_STROKE_DEFAULT)
+    expect(settings.readingShadowBlur).toBe(READING_SHADOW_BLUR_DEFAULT)
+    expect(settings.readingShadowAlpha).toBe(READING_SHADOW_ALPHA_DEFAULT)
+    expect(settings.readingSmoothing).toBe('auto')
 
-    settings.readingStroke = 0.3
-    settings.readingShadowBlur = 0.6
-    settings.readingShadowAlpha = 0.2
+    const root = document.documentElement
+    // 禁用破坏 ClearType 网格对齐的矢量描边，恒输出 0px transparent
+    expect(strokeCss(settings.readingStroke)).toBe('0px transparent')
+    expect(root.style.getPropertyValue('--reading-text-stroke')).toBe('0px transparent')
+    expect(root.style.getPropertyValue('--reading-no-stroke')).toBe('0px transparent')
+
+    // 浅色默认 0.20 -> 0.01px currentcolor 28%；深色自动按 0.55x 衰减防膨胀 -> 15.4%
+    expect(root.style.getPropertyValue('--reading-text-shadow')).toBe(
+      '0 0 0.01px color-mix(in srgb, currentcolor 28%, transparent)',
+    )
+    expect(root.style.getPropertyValue('--reading-text-shadow-dark')).toBe(
+      '0 0 0.01px color-mix(in srgb, currentcolor 15.4%, transparent)',
+    )
+    // 默认不加模糊墨晕，粗体豁免阴影为 none
+    expect(root.style.getPropertyValue('--reading-bold-text-shadow')).toBe('none')
+    expect(root.style.getPropertyValue('--reading-bold-text-shadow-dark')).toBe('none')
+  })
+
+  it('墨晕开启时随 currentcolor 混合且正文字重 ≥600 自动豁免增浓层', () => {
+    const settings = useSettingsStore()
+    settings.readingStroke = 0.35
+    settings.readingShadowBlur = 0.35
+    settings.readingShadowAlpha = 0.3
     settings.applyReaderStyles()
 
     const root = document.documentElement
-    // 脚本 strokeText = `${strokeValue}px currentcolor`
-    expect(root.style.getPropertyValue('--reading-text-stroke')).toBe('0.3px currentcolor')
-    // 脚本 getTextShadowCss(size, color) = `0 0 ${size}px ${color}`
-    expect(root.style.getPropertyValue('--reading-text-shadow')).toBe('0 0 0.6px rgba(124, 124, 124, 0.2)')
-    // 脚本 --fr-no-stroke，粗体与等宽字体豁免用
-    expect(root.style.getPropertyValue('--reading-no-stroke')).toBe('0px transparent')
-    // 两层不再合成到同一个 text-shadow 里
-    expect(root.style.getPropertyValue('--reading-text-shadow-soft')).toBe('')
+    expect(root.style.getPropertyValue('--reading-text-shadow')).toBe(
+      '0 0 0.01px color-mix(in srgb, currentcolor 49%, transparent), 0 0 0.35px color-mix(in srgb, currentcolor 16.5%, transparent)',
+    )
+    expect(root.style.getPropertyValue('--reading-bold-text-shadow')).toBe(
+      '0 0 0.35px color-mix(in srgb, currentcolor 16.5%, transparent)',
+    )
+
+    // 正文字重升至 600 时，普通文本变量同样自动剥离微墨增浓层
+    settings.fontWeight = 600
+    settings.applyReaderStyles()
+    expect(root.style.getPropertyValue('--reading-text-shadow')).toBe(
+      '0 0 0.35px color-mix(in srgb, currentcolor 16.5%, transparent)',
+    )
+    expect(boldShadowCss(0.35, 0.3, true)).toBe(
+      '0 0 0.35px color-mix(in srgb, currentcolor 10.5%, transparent)',
+    )
   })
 
-  it('描边与墨晕超界时钳制到脚本的量程上限', () => {
+  it('增浓与墨晕超界时安全钳制，透明度归零时不输出墨晕层', () => {
     const settings = useSettingsStore()
     settings.readingStroke = 5
     settings.readingShadowBlur = 9
@@ -143,140 +179,109 @@ describe('useSettingsStore', () => {
     settings.applyReaderStyles()
 
     const root = document.documentElement
-    // 脚本判断 strokeValue <= 1.0、shadowValue <= 4，超出即不输出声明
-    expect(root.style.getPropertyValue('--reading-text-stroke')).toBe('1px currentcolor')
-    expect(root.style.getPropertyValue('--reading-text-shadow')).toBe('0 0 4px rgba(124, 124, 124, 1)')
+    expect(root.style.getPropertyValue('--reading-text-stroke')).toBe('0px transparent')
+    expect(root.style.getPropertyValue('--reading-text-shadow')).toBe(
+      '0 0 0.01px currentcolor, 0 0 0.01px color-mix(in srgb, currentcolor 40%, transparent), 0 0 4px color-mix(in srgb, currentcolor 55%, transparent)',
+    )
+
+    expect(shadowCss(0.45, 0, { stroke: 0.2 })).toBe(
+      '0 0 0.01px color-mix(in srgb, currentcolor 28%, transparent)',
+    )
   })
 
-  it('脚本量程内的存量阴影值原样保留', () => {
+  it('系统感知抗锯齿平滑：macOS 启用灰度/antialiased，Windows/Linux 保持原生', () => {
+    expect(resolveFontSmoothing('auto', true)).toEqual({ webkit: 'antialiased', moz: 'grayscale' })
+    expect(resolveFontSmoothing('auto', false)).toEqual({ webkit: 'auto', moz: 'auto' })
+    expect(resolveFontSmoothing('subpixel', true)).toEqual({ webkit: 'subpixel-antialiased', moz: 'auto' })
+    expect(resolveFontSmoothing('antialiased', false)).toEqual({ webkit: 'antialiased', moz: 'grayscale' })
+  })
+
+  it('旧版未改动或默认预设均无感升级至第 8 代无毛刺算法', () => {
+    // 1. 第 7 代默认三件套（0.015 / 0 / 0.867 / subpixel）-> 第 8 代锐利默认
     localStorage.setItem(
       'airss.settings.v1',
       JSON.stringify({
-        readingStroke: 0.34,
-        readingShadowBlur: 1.4,
-        readingShadowAlpha: 0.87,
-        renderScale: 3,
+        readingStroke: 0.015,
+        readingShadowBlur: 0,
+        readingShadowAlpha: 0xdd / 0xff,
+        readingSmoothing: 'subpixel',
+        renderScale: 7,
       }),
     )
     setActivePinia(createPinia())
+    let s = useSettingsStore()
+    expect(s.readingStroke).toBe(READING_STROKE_DEFAULT)
+    expect(s.readingShadowBlur).toBe(0)
+    expect(s.readingShadowAlpha).toBe(READING_SHADOW_ALPHA_DEFAULT)
+    expect(s.readingSmoothing).toBe('auto')
 
-    const settings = useSettingsStore()
-    // 脚本阴影上限是 4px，1.4 落在量程内，不再被钳
-    expect(settings.readingShadowBlur).toBe(1.4)
-    // 0.34 是旧版自造的描边刻度，脚本里没有这个量，回落脚本默认
-    expect(settings.readingStroke).toBe(0.015)
-    // 第 3 代浓度刻度就是 0~1，不能被再放大一次
-    expect(settings.readingShadowAlpha).toBeCloseTo(0.87, 5)
-  })
-
-  it('浓度归零只关掉墨晕，描边仍然保留', () => {
-    const settings = useSettingsStore()
-    settings.readingStroke = 0.3
-    settings.readingShadowBlur = 0.75
-    settings.readingShadowAlpha = 0
-    settings.applyReaderStyles()
-
-    const root = document.documentElement
-    // 两个独立属性：关墨晕不该顺手把描边也关掉
-    expect(root.style.getPropertyValue('--reading-text-stroke')).toBe('0.3px currentcolor')
-    expect(root.style.getPropertyValue('--reading-text-shadow')).toBe('none')
-  })
-
-  it('旧版的描边读数作废，只保留墨晕', () => {
+    // 2. 第 5/6 代默认（0.015 / 0.75 / 0.867）-> 第 8 代锐利默认
     localStorage.setItem(
       'airss.settings.v1',
-      JSON.stringify({ readingStroke: 0.22, readingShadowBlur: 0.6, readingShadowAlpha: 0.18 }),
+      JSON.stringify({
+        readingStroke: 0.015,
+        readingShadowBlur: 0.75,
+        readingShadowAlpha: 0xdd / 0xff,
+        renderScale: 6,
+      }),
     )
     setActivePinia(createPinia())
+    s = useSettingsStore()
+    expect(s.readingStroke).toBe(READING_STROKE_DEFAULT)
+    expect(s.readingShadowBlur).toBe(0)
 
-    const settings = useSettingsStore()
-    // 0.22 是我们自造刻度上的读数，脚本里没有这个值，回落到脚本默认
-    expect(settings.readingStroke).toBe(0.015)
-    expect(settings.readingShadowBlur).toBe(0.6)
-    // 纯黑阴影时代上限 0.40，换算到现在的刻度
-    expect(settings.readingShadowAlpha).toBeCloseTo(0.45, 5)
-  })
-
-  it('从未动过的用户直接落到脚本口径的默认值', () => {
+    // 3. 第 7 代「纸墨质感」预设 -> 第 8 代「纸墨质感」预设
     localStorage.setItem(
       'airss.settings.v1',
-      JSON.stringify({ readingStroke: 0.1, readingShadowBlur: 0, readingShadowAlpha: 0 }),
+      JSON.stringify({
+        readingStroke: 0.03,
+        readingShadowBlur: 0.55,
+        readingShadowAlpha: 0xdd / 0xff,
+        renderScale: 7,
+      }),
     )
     setActivePinia(createPinia())
+    s = useSettingsStore()
+    expect(s.readingStroke).toBe(0.35)
+    expect(s.readingShadowBlur).toBe(0.35)
+    expect(s.readingShadowAlpha).toBe(0.3)
 
-    const settings = useSettingsStore()
-    expect(settings.readingStroke).toBe(0.015)
-    // 第 7 代起墨晕默认关闭，从没动过的人不该被留在 0.75px 的灰边里
-    expect(settings.readingShadowBlur).toBe(0)
-    expect(settings.readingShadowAlpha).toBeCloseTo(0xdd / 0xff, 6)
-  })
-
-  it('渲染功能上线前就存在的设置不会被当成第 1 代刻度换算', () => {
-    // 这类记录没有 renderScale，三个渲染值来自合并 DEFAULT_SETTINGS，
-    // 也就是当前默认。若按第 1 代（上限 0.40）换算，0.867 会算成 2.17 再钳满。
+    // 4. 用户主动设为 0 的极简偏好原样保留
     localStorage.setItem(
       'airss.settings.v1',
-      JSON.stringify({ fontSize: 18, readingStroke: 0.015, readingShadowBlur: 0.75, readingShadowAlpha: 0xdd / 0xff }),
+      JSON.stringify({
+        readingStroke: 0,
+        readingShadowBlur: 0,
+        readingShadowAlpha: 0,
+        readingSmoothing: 'antialiased',
+        renderScale: 7,
+      }),
     )
     setActivePinia(createPinia())
-
-    const settings = useSettingsStore()
-    expect(settings.fontSize).toBe(18)
-    expect(settings.readingStroke).toBe(0.015)
-    // 0.015/0.75/0.867 是第 5、6 代的默认三件套，识别为「从没动过」后归零
-    expect(settings.readingShadowBlur).toBe(0)
-    expect(settings.readingShadowAlpha).toBeCloseTo(0xdd / 0xff, 6)
+    s = useSettingsStore()
+    expect(s.readingStroke).toBe(0)
+    expect(s.readingSmoothing).toBe('antialiased')
   })
 
-  it('落在第二代默认值的用户也直接换成新默认', () => {
+  it('第 7 代自定义微调读数按平滑曲线升级，第 8 代保持原值', () => {
     localStorage.setItem(
       'airss.settings.v1',
-      JSON.stringify({ readingStroke: 0.015, readingShadowBlur: 0.75, readingShadowAlpha: 0.3, renderScale: 2 }),
+      JSON.stringify({ readingStroke: 0.06, readingShadowBlur: 1.4, readingShadowAlpha: 0.87, renderScale: 7 }),
     )
     setActivePinia(createPinia())
+    let s = useSettingsStore()
+    expect(s.readingStroke).toBe(0.33)
+    expect(s.readingShadowBlur).toBe(1.4)
+    expect(s.readingShadowAlpha).toBeCloseTo(0.87, 5)
 
-    expect(useSettingsStore().readingShadowAlpha).toBeCloseTo(0xdd / 0xff, 6)
-  })
-
-  it('第二代用户自定义过的浓度按刻度换算到新上限', () => {
     localStorage.setItem(
       'airss.settings.v1',
-      JSON.stringify({ readingStroke: 0.015, readingShadowBlur: 0.75, readingShadowAlpha: 0.45, renderScale: 2 }),
+      JSON.stringify({ readingStroke: 0.42, readingShadowBlur: 0.3, readingShadowAlpha: 0.5, renderScale: 8 }),
     )
     setActivePinia(createPinia())
-
-    // 0.45 / 0.60 × 1.0 = 0.75
-    expect(useSettingsStore().readingShadowAlpha).toBeCloseTo(0.75, 5)
-  })
-
-  it('第 4 代的描边当量同样作废', () => {
-    localStorage.setItem(
-      'airss.settings.v1',
-      JSON.stringify({ readingStroke: 0.06, readingShadowBlur: 1.2, readingShadowAlpha: 0.92, renderScale: 4 }),
-    )
-    setActivePinia(createPinia())
-
-    // 8 向硬阴影的「描边当量」不是脚本的量，一并回落
-    expect(useSettingsStore().readingStroke).toBe(0.015)
-  })
-
-  it('第 5 代的描边读数也是自造刻度，迁移时回落', () => {
-    localStorage.setItem(
-      'airss.settings.v1',
-      JSON.stringify({ readingStroke: 0.06, renderScale: 5 }),
-    )
-    setActivePinia(createPinia())
-
-    expect(useSettingsStore().readingStroke).toBe(0.015)
-  })
-
-  it('第 7 代的设置不会再被缩放', () => {
-    localStorage.setItem(
-      'airss.settings.v1',
-      JSON.stringify({ readingStroke: 0.06, renderScale: 7 }),
-    )
-    setActivePinia(createPinia())
-
-    expect(useSettingsStore().readingStroke).toBe(0.06)
+    s = useSettingsStore()
+    expect(s.readingStroke).toBe(0.42)
+    expect(s.readingShadowBlur).toBe(0.3)
+    expect(s.readingShadowAlpha).toBe(0.5)
   })
 })

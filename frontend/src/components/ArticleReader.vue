@@ -24,6 +24,7 @@ import { useSettingsStore } from '@/stores/settings'
 import { convertHtml, convertText } from '@/utils/chinese'
 import { collapseBlankPosters } from '@/utils/blankPoster'
 import { isLikelyExcerpt } from '@/utils/content'
+import { observeBoldExemptions, syncBoldExemptions } from '@/utils/fontRender'
 import { mediaCacheEnabled, proxyImagesInHtml } from '@/utils/mediaProxy'
 import { resolveViewMode } from '@/utils/viewMode'
 const props = defineProps<{
@@ -138,6 +139,8 @@ function normalize(value: string): string {
 
 onBeforeUnmount(() => {
   if (flashTimer != null) window.clearTimeout(flashTimer)
+  stopBoldObserver?.()
+  stopBoldObserver = null
 })
 
 // Telegram 的图片地址是限时签名，过期后一律 404。地址本身救不回来（token 是
@@ -184,11 +187,23 @@ function watchImageErrors(el: HTMLElement | null): void {
   el?.addEventListener('error', onImageError, true)
 }
 
+let stopBoldObserver: (() => void) | null = null
+
 watch(
   bodyEl,
   (el, prev) => {
     prev?.removeEventListener('error', onImageError, true)
     watchImageErrors(el)
+    stopBoldObserver?.()
+    stopBoldObserver = el ? observeBoldExemptions(el) : null
+  },
+  { flush: 'post' },
+)
+
+watch(
+  [html, () => settings.fontWeight, () => settings.fontFamily, () => settings.customFont],
+  () => {
+    syncBoldExemptions(bodyEl.value)
   },
   { flush: 'post' },
 )
@@ -270,7 +285,7 @@ function onContentClick(event: MouseEvent): void {
         </span>
       </div>
 
-      <h1 class="text-3xl sm:text-4xl font-extrabold leading-tight tracking-tight text-[var(--text-primary)]" style="font-family: var(--font-display)">
+      <h1 class="text-3xl sm:text-4xl font-extrabold leading-tight tracking-tight text-[var(--text-primary)]" style="font-family: inherit">
         {{ displayTitle }}
       </h1>
 
@@ -418,14 +433,13 @@ function onContentClick(event: MouseEvent): void {
   line-height: var(--reading-leading, 1.7);
   font-weight: var(--reading-font-weight, 400);
   letter-spacing: var(--reading-letter-spacing, normal);
-  /* 字体描边与墨晕：移植自脚本 416688 的 fontAdvancedStyle。
-     脚本原样是两个独立属性：
-       -webkit-text-stroke: var(--fr-font-stroke);   // 0.015px currentcolor
-       text-shadow: var(--fr-font-shadow);           // 0 0 0.75px #7c7c7cdd
-     放在容器上让后代继承，与脚本的 :is(选择器){…} 等价。 */
-  -webkit-text-stroke: var(--reading-text-stroke, 0px currentcolor);
-  text-shadow: var(--reading-text-shadow, none);
+  /* 字体渲染（移植优化自脚本 416688）：
+     - -webkit-text-stroke 保持 0px transparent，避免破坏 ClearType 字形对齐产生毛刺
+     - text-shadow 由次阈值 currentcolor 微墨层与可选纸墨柔化构成，自动适配浅/深色背景 */
+  -webkit-text-stroke: var(--reading-text-stroke, 0px transparent);
+  text-shadow: var(--reading-active-shadow, none);
   -webkit-font-smoothing: var(--reading-smoothing, auto);
+  -moz-osx-font-smoothing: var(--reading-moz-smoothing, auto);
   text-rendering: var(--reading-text-render, optimizeLegibility);
   font-kerning: var(--reading-font-kerning, auto);
   font-optical-sizing: var(--reading-font-optical, auto);
@@ -436,12 +450,8 @@ function onContentClick(event: MouseEvent): void {
   text-align: var(--reading-align, left);
 }
 
-/* 粗体豁免描边（脚本的 fixStroke → `ultimate-bold-correct` 规则，`_m.js:1464-1465`）：
-     .ultimate-bold-correct,[ultimate-bold-correct]{
-       font-synthesis:weight style!important;
-       -webkit-text-stroke:var(--fr-fix-stroke)!important;   // 0px transparent
-     }
-   字重 ≥600 时字形本来就厚，再描边只会糊成一团；墨晕保留。 */
+/* 粗体豁免增浓（静态选择器 + 动态扫描 `[data-fr-bold]`）：
+   字重 ≥600 时字形本身已饱满，只保留可选柔化，不再叠加强化层。 */
 .reading-body :deep(h1),
 .reading-body :deep(h2),
 .reading-body :deep(h3),
@@ -449,21 +459,48 @@ function onContentClick(event: MouseEvent): void {
 .reading-body :deep(h5),
 .reading-body :deep(h6),
 .reading-body :deep(b),
-.reading-body :deep(strong) {
+.reading-body :deep(strong),
+.reading-body :deep(th),
+.reading-body :deep(dt),
+.reading-body :deep(summary),
+.reading-body :deep([data-fr-bold]),
+.reading-body :deep([ultimate-bold-correct]) {
   font-synthesis: weight style;
   -webkit-text-stroke: var(--reading-no-stroke, 0px transparent);
+  text-shadow: var(--reading-active-bold-shadow, none);
 }
 
-/* 代码块整族豁免。脚本的 `fontEx` 默认值（`_m.js:1394`）就是
-     `[class*='watermark' i],.textLayer *,pre,pre *,code,code *`
-   而 `cssExclude`（`_m.js:1461`）对这批选择器下的是排除规则：
-     :is(fontEx){ text-shadow:none!important;
-                  -webkit-text-stroke:0px transparent!important }
-   两个属性各自由开关控制，开启哪个就排除哪个。等宽字体加描边会糊成一团。 */
+/* 代码块、数学公式与图标整族豁免（对应脚本 `fontCSS` 与 `fontEx` 排除规则）。 */
 .reading-body :deep(pre),
 .reading-body :deep(pre *),
 .reading-body :deep(code),
-.reading-body :deep(code *) {
+.reading-body :deep(code *),
+.reading-body :deep(kbd),
+.reading-body :deep(samp) {
+  text-shadow: none;
+  -webkit-text-stroke: var(--reading-no-stroke, 0px transparent);
+  font-feature-settings: "liga" 0, "tnum", "zero";
+}
+
+.reading-body :deep(math),
+.reading-body :deep(math *),
+.reading-body :deep(mjx-container),
+.reading-body :deep(mjx-container *),
+.reading-body :deep(.katex),
+.reading-body :deep(.katex *),
+.reading-body :deep([class*='icon' i]),
+.reading-body :deep([class*='symbols' i]),
+.reading-body :deep([class*='glyph']),
+.reading-body :deep(i[class]),
+.reading-body :deep(svg),
+.reading-body :deep(svg *) {
+  text-shadow: none;
+  -webkit-text-stroke: var(--reading-no-stroke, 0px transparent);
+}
+
+/* 选中高亮时剥离文字阴影，防止选区背景与阴影叠加发虚（对应脚本 `selectionCss`） */
+.reading-body ::selection,
+.reading-body :deep(::selection) {
   text-shadow: none;
   -webkit-text-stroke: var(--reading-no-stroke, 0px transparent);
 }
