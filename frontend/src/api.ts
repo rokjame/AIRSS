@@ -711,6 +711,8 @@ export const api = {
     tag?: string | undefined
     /** `exactOptionalPropertyTypes` 下显式允许 undefined：调用方常直接传 `x || undefined` */
     q?: string | undefined
+    since?: string | undefined
+    until?: string | undefined
   }) => {
     const query = new URLSearchParams()
     if (params.scope) query.set('scope', params.scope)
@@ -721,6 +723,8 @@ export const api = {
     if (params.limit) query.set('limit', String(params.limit))
     if (params.tag) query.set('tag', params.tag)
     if (params.q) query.set('q', params.q)
+    if (params.since) query.set('since', params.since)
+    if (params.until) query.set('until', params.until)
     return http.get<ArticlePage>(`/api/articles?${query.toString()}`)
   },
   counts: () => http.get<UnreadCounts>('/api/articles/counts'),

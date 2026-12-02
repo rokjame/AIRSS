@@ -26,7 +26,7 @@ from airss.reader import changes as change_store
 from airss.reader import state as state_store
 from airss.reader import subscriptions
 from airss.search import enrich
-from airss.store.clock import Clock, to_iso
+from airss.store.clock import Clock, from_iso, to_iso
 from airss.store.db import Database
 
 log = logging.getLogger(__name__)
@@ -188,6 +188,8 @@ async def list_articles(
     limit: int = Query(default=article_store.DEFAULT_PAGE_SIZE),
     tag: str = Query(default="", max_length=64),
     q: str = Query(default="", max_length=200),
+    since: str = Query(default="", max_length=64),
+    until: str = Query(default="", max_length=64),
 ) -> ArticleListResponse:
     """按范围与过滤条件取一页文章。
 
@@ -201,6 +203,14 @@ async def list_articles(
     那是另一条链路。
     """
     db, _ = _ctx(request)
+    try:
+        since_iso = to_iso(from_iso(since.strip())) if since.strip() else None
+        until_iso = to_iso(from_iso(until.strip())) if until.strip() else None
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="时间筛选格式无效"
+        ) from None
+
     page = await article_store.list_articles(
         db,
         user_id=user.id,
@@ -212,6 +222,8 @@ async def list_articles(
         page_size=limit,
         tag=tag,
         query=q,
+        since=since_iso,
+        until=until_iso,
     )
     tags_map = await enrich.tags_of_articles(
         db, article_ids=[row.id for row in page.articles]

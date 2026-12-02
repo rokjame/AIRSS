@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import AssistantPanel from '../components/AssistantPanel.vue'
 import { useAssistantStore } from '../stores/assistant'
@@ -32,6 +32,10 @@ function sseBody(frames: string[]): Response {
 }
 
 describe('助手问答', () => {
+  beforeEach(() => {
+    localStorage.clear()
+  })
+
   it('流式回答逐段追加，结束后引用可点击', async () => {
     setActivePinia(createPinia())
     const assistant = useAssistantStore()
@@ -268,5 +272,45 @@ describe('助手问答', () => {
     expect(wrapper.html()).toContain('<h2>政策要点</h2>')
     expect(wrapper.html()).toContain('<strong>结论</strong>：目标达到 17.5%')
     expect(wrapper.find('button[data-cite-index="1"]').exists()).toBe(true)
+  })
+
+  it('切换文章、切换上下文或重建 store 后仍保留各自缓存的 AI 输出与引用', async () => {
+    setActivePinia(createPinia())
+    const assistant = useAssistantStore()
+
+    stubFetch((url) => {
+      if (url.includes('/ask/stream')) {
+        return sseBody([
+          'data: 缓存测试回答内容[1]',
+          'event: citations\ndata: {"citations":[{"index":1,"text":"第一段"}]}',
+        ])
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+
+    assistant.setArticle(101)
+    assistant.question = '第一篇文章问什么'
+    await assistant.ask()
+    expect(assistant.turns).toHaveLength(2)
+
+    // 切到另一篇文章或切到知识库，当前视图切换为对应空会话
+    assistant.setArticle(202)
+    expect(assistant.turns).toHaveLength(0)
+    assistant.setContext('kb')
+    expect(assistant.turns).toHaveLength(0)
+
+    // 切回第 101 篇文章，之前输出的 AI 内容与引用完整保留
+    assistant.setContext('article')
+    assistant.setArticle(101)
+    expect(assistant.turns).toHaveLength(2)
+    expect(assistant.turns[1]!.content).toBe('缓存测试回答内容[1]')
+    expect(assistant.turns[1]!.citations).toHaveLength(1)
+
+    // 模拟页面刷新重建 Pinia store，仍能从 localStorage 恢复
+    setActivePinia(createPinia())
+    const restored = useAssistantStore()
+    restored.setArticle(101)
+    expect(restored.turns).toHaveLength(2)
+    expect(restored.turns[1]!.content).toBe('缓存测试回答内容[1]')
   })
 })

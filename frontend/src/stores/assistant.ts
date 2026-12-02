@@ -54,6 +54,8 @@ export interface BatchScopeInput {
 }
 
 const MODEL_STORAGE_KEY = 'airss.assistant.model'
+const THREADS_STORAGE_KEY = 'airss.assistant.threads.v1'
+const MAX_CACHED_THREADS = 30
 
 const FALLBACK_SKILLS: AiSkill[] = [
   {
@@ -139,6 +141,63 @@ function saveModel(value: string): void {
   }
 }
 
+function buildThreadKey(ctx: AssistantContext, id: number | null): string {
+  if (ctx === 'kb') return 'kb'
+  if (ctx === 'batch') return 'batch'
+  return id != null ? `article:${id}` : 'article:none'
+}
+
+function loadThreadsFromStorage(): Record<string, Turn[]> {
+  try {
+    const raw = localStorage.getItem(THREADS_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object') return {}
+    const result: Record<string, Turn[]> = {}
+    for (const [key, list] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!Array.isArray(list) || list.length === 0) continue
+      result[key] = list
+        .filter((item): item is Turn => Boolean(item && typeof item === 'object'))
+        .map((item) => ({
+          role: item.role === 'user' ? 'user' : 'assistant',
+          content: String(item.content ?? ''),
+          citations: Array.isArray(item.citations) ? item.citations : [],
+          streaming: false,
+          ...(item.model ? { model: String(item.model) } : {}),
+          ...(item.skill ? { skill: String(item.skill) } : {}),
+        }))
+    }
+    return result
+  } catch {
+    return {}
+  }
+}
+
+function persistThreadsToStorage(cache: Record<string, Turn[]>): void {
+  try {
+    const compact: Record<string, Turn[]> = {}
+    const entries = Object.entries(cache).filter(([, list]) => list.length > 0)
+    const trimmed = entries.slice(-MAX_CACHED_THREADS)
+    for (const [key, list] of trimmed) {
+      compact[key] = list.map((item) => ({
+        role: item.role,
+        content: item.content,
+        citations: item.citations,
+        streaming: false,
+        ...(item.model ? { model: item.model } : {}),
+        ...(item.skill ? { skill: item.skill } : {}),
+      }))
+    }
+    if (Object.keys(compact).length === 0) {
+      localStorage.removeItem(THREADS_STORAGE_KEY)
+    } else {
+      localStorage.setItem(THREADS_STORAGE_KEY, JSON.stringify(compact))
+    }
+  } catch {
+    // 存储配额不足或受限环境时保留内存缓存即可
+  }
+}
+
 export const useAssistantStore = defineStore('assistant', () => {
   const status = ref<AiStatus>({
     enabled: false,
@@ -166,7 +225,9 @@ export const useAssistantStore = defineStore('assistant', () => {
   const batchFilter = ref<BatchAskFilter>('unread')
   const batchLimit = ref<number>(15)
 
-  const turns = ref<Turn[]>([])
+  const threadCache: Record<string, Turn[]> = loadThreadsFromStorage()
+  const activeThreadKey = computed(() => buildThreadKey(context.value, articleId.value))
+  const turns = ref<Turn[]>(threadCache[buildThreadKey('article', null)] ?? [])
   const question = ref('')
   const busy = ref(false)
   const error = ref('')
@@ -288,12 +349,23 @@ export const useAssistantStore = defineStore('assistant', () => {
     saveModel(cleaned)
   }
 
+  function activateThread(key: string): void {
+    const existing = threadCache[key]
+    if (existing) {
+      // 刷新 LRU 顺序：把最近访问的会话挪到末尾
+      delete threadCache[key]
+      threadCache[key] = existing
+      turns.value = existing
+    } else {
+      turns.value = []
+    }
+  }
+
   function setContext(next: AssistantContext): void {
     if (context.value === next) return
     context.value = next
     ensureCompatibleSkill(next)
-    // 换范围就换话题，沿用旧历史只会让回答夹带上一次的内容
-    turns.value = []
+    activateThread(buildThreadKey(next, articleId.value))
     error.value = ''
   }
 
@@ -302,7 +374,10 @@ export const useAssistantStore = defineStore('assistant', () => {
     articleId.value = id
     // 换文章后上一轮的引用位置不再有意义
     highlight.value = null
-    if (context.value === 'article') turns.value = []
+    if (context.value === 'article') {
+      activateThread(buildThreadKey('article', id))
+      error.value = ''
+    }
   }
 
   function history(): { role: string; content: string }[] {
@@ -318,6 +393,10 @@ export const useAssistantStore = defineStore('assistant', () => {
     const skillId = activeSkill.value?.id ?? selectedSkillId.value
     const modelOverride = selectedModel.value.trim()
     const initialModel = modelOverride || status.value.chat_model || ''
+    const targetKey = activeThreadKey.value
+    const targetTurns = turns.value
+    threadCache[targetKey] = targetTurns
+
     const userTurn: Turn = { role: 'user', content: text, citations: [] }
     const assistantTurn: Turn = {
       role: 'assistant',
@@ -328,7 +407,8 @@ export const useAssistantStore = defineStore('assistant', () => {
       ...(activeSkill.value?.name ? { skill: activeSkill.value.name } : {}),
     }
     const before = history()
-    turns.value.push(userTurn, assistantTurn)
+    targetTurns.push(userTurn, assistantTurn)
+    persistThreadsToStorage(threadCache)
     question.value = ''
     busy.value = true
     error.value = ''
@@ -403,7 +483,9 @@ export const useAssistantStore = defineStore('assistant', () => {
     } catch (exc) {
       assistantTurn.streaming = false
       assistantTurn.content = ''
-      turns.value = turns.value.filter((turn) => turn !== assistantTurn && turn !== userTurn)
+      const filtered = targetTurns.filter((turn) => turn !== assistantTurn && turn !== userTurn)
+      targetTurns.splice(0, targetTurns.length, ...filtered)
+      persistThreadsToStorage(threadCache)
       question.value = text
       error.value = exc instanceof ApiError ? exc.message : '提问失败'
     } finally {
@@ -422,11 +504,39 @@ export const useAssistantStore = defineStore('assistant', () => {
   ): Promise<void> {
     return new Promise((resolve) => {
       let settled = false
+      let buffered = ''
+      let rafId: number | null = null
+
+      const flushAll = (): void => {
+        if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafId)
+          rafId = null
+        }
+        if (buffered) {
+          turn.content += buffered
+          buffered = ''
+        }
+      }
+
+      const pump = (): void => {
+        rafId = null
+        if (!buffered) return
+        // 按队列长度自适应步长：突发大块时平滑逐帧展开，同时保证不积压延迟
+        const step = Math.max(4, Math.ceil(buffered.length / 6))
+        turn.content += buffered.slice(0, step)
+        buffered = buffered.slice(step)
+        if (buffered && !settled && typeof requestAnimationFrame === 'function') {
+          rafId = requestAnimationFrame(pump)
+        }
+      }
+
       const finish = (): void => {
         if (settled) return
         settled = true
+        flushAll()
         turn.streaming = false
         activeFinish = null
+        persistThreadsToStorage(threadCache)
         resolve()
       }
       activeFinish = finish
@@ -436,12 +546,20 @@ export const useAssistantStore = defineStore('assistant', () => {
           if (meta.model) turn.model = meta.model
         },
         onChunk: (piece) => {
-          turn.content += piece
+          if (typeof requestAnimationFrame !== 'function') {
+            turn.content += piece
+            return
+          }
+          buffered += piece
+          if (rafId === null) {
+            rafId = requestAnimationFrame(pump)
+          }
         },
         onCitations: (items) => {
           turn.citations = mapCitations(items)
         },
         onError: (message) => {
+          flushAll()
           if (!turn.content) turn.content = message
           finish()
         },
@@ -506,7 +624,10 @@ export const useAssistantStore = defineStore('assistant', () => {
 
   function reset(): void {
     stopStream()
+    const key = activeThreadKey.value
+    delete threadCache[key]
     turns.value = []
+    persistThreadsToStorage(threadCache)
     question.value = ''
     error.value = ''
     highlight.value = null

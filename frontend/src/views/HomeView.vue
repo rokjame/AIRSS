@@ -7,7 +7,7 @@
  * 3. 每日信息按领域分类展示（技术/AI、科技/效率、科普/健康、文化读书…）；
  * 4. 结构化要点提炼呈现，彻底告别原封不动的数据流水账。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 
@@ -31,18 +31,61 @@ const rawArticles = ref<Article[]>([])
 const dailyAiSummaries = ref<Record<string, string>>({})
 const generatingDates = ref<Record<string, boolean>>({})
 
+function startOfLocalDay(date: Date): Date {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate())
+}
+
 function getCutoffTime(range: TimeRange): number {
-  const now = Date.now()
+  const now = new Date()
+  const todayStart = startOfLocalDay(now).getTime()
   switch (range) {
     case '24h':
-      return now - 24 * 3600 * 1000
+      return now.getTime() - 24 * 3600 * 1000
     case '3d':
-      return now - 3 * 24 * 3600 * 1000
+      return todayStart - 2 * 24 * 3600 * 1000
     case '7d':
-      return now - 7 * 24 * 3600 * 1000
+      return todayStart - 6 * 24 * 3600 * 1000
     case 'all':
       return 0
   }
+}
+
+interface DayWindow {
+  since?: string
+  until?: string
+  limit: number
+}
+
+function buildDayWindows(range: TimeRange): DayWindow[] {
+  const now = new Date()
+  if (range === '24h') {
+    return [{ since: new Date(now.getTime() - 24 * 3600 * 1000).toISOString(), limit: 100 }]
+  }
+
+  const days = range === '3d' ? 3 : range === '7d' ? 7 : 14
+  const perDayLimit = range === '3d' ? 60 : range === '7d' ? 40 : 25
+  const todayStart = startOfLocalDay(now).getTime()
+  const dayMs = 24 * 3600 * 1000
+  const windows: DayWindow[] = []
+
+  for (let offset = 0; offset < days; offset += 1) {
+    const startMs = todayStart - offset * dayMs
+    const window: DayWindow = {
+      since: new Date(startMs).toISOString(),
+      limit: perDayLimit,
+    }
+    if (offset > 0) {
+      window.until = new Date(startMs + dayMs).toISOString()
+    }
+    windows.push(window)
+  }
+
+  if (range === 'all') {
+    const oldestStartMs = todayStart - (days - 1) * dayMs
+    windows.push({ until: new Date(oldestStartMs).toISOString(), limit: 60 })
+  }
+
+  return windows
 }
 
 // 格式化日期 key (YYYY-MM-DD)
@@ -200,35 +243,51 @@ const totalArticleCount = computed(() => {
   return dateSections.value.reduce((acc, d) => acc + d.articles.length, 0)
 })
 
+let loadToken = 0
+
 async function loadData(): Promise<void> {
+  const token = ++loadToken
   loading.value = true
+  const windows = buildDayWindows(activeRange.value)
   try {
-    const [eventsRes, articlesRes] = await Promise.allSettled([
-      api.events(),
-      api.articles({ filter: 'unread', limit: 80 }),
-      feeds.loadSubscriptions(),
+    const [eventsRes, , ...articlePages] = await Promise.all([
+      api.events().catch(() => null),
+      feeds.loadSubscriptions().catch(() => null),
+      ...windows.map((win) =>
+        api
+          .articles({
+            filter: 'all',
+            limit: win.limit,
+            since: win.since,
+            until: win.until,
+          })
+          .catch(() => null),
+      ),
     ])
+    if (token !== loadToken) return
 
-    if (eventsRes.status === 'fulfilled') {
-      rawEvents.value = eventsRes.value.groups || []
+    if (eventsRes?.groups) {
+      rawEvents.value = eventsRes.groups
     }
 
-    if (articlesRes.status === 'fulfilled') {
-      let articles = articlesRes.value.articles || []
-      if (articles.length < 20) {
-        try {
-          const fallback = await api.articles({ filter: 'all', limit: 60 })
-          articles = fallback.articles || []
-        } catch {
-          // ignore
-        }
+    const merged = new Map<number, Article>()
+    for (const page of articlePages) {
+      if (!page?.articles) continue
+      for (const art of page.articles) {
+        if (!merged.has(art.id)) merged.set(art.id, art)
       }
-      rawArticles.value = articles
     }
+    rawArticles.value = Array.from(merged.values()).sort(
+      (a, b) => new Date(b.published_at).getTime() - new Date(a.published_at).getTime(),
+    )
   } finally {
-    loading.value = false
+    if (token === loadToken) loading.value = false
   }
 }
+
+watch(activeRange, () => {
+  void loadData()
+})
 
 async function handleGenerateSummary(dateKey: string): Promise<void> {
   const section = dateSections.value.find((s) => s.dateKey === dateKey)

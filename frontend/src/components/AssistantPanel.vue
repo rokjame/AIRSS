@@ -8,7 +8,7 @@
  * - 对话流：开放式编辑台排版（无冗余外框），实时流式 Markdown + 行内溯源角标
  * - 底部统一输入舱：整合 SKILL 切换、模型切换与流式发送控制
  */
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { Popover as APopover, Tooltip as ATooltip, message } from 'ant-design-vue'
 import {
@@ -57,6 +57,8 @@ const scroller = ref<HTMLElement | null>(null)
 const skillOpen = ref(false)
 const modelOpen = ref(false)
 const customModelInput = ref('')
+const waitSeconds = ref(0)
+let waitTimer: number | null = null
 
 const openTitle = computed(() => {
   if (assistant.articleId == null) return ''
@@ -149,6 +151,31 @@ onMounted(() => {
     void assistant.loadStatus()
   }
 })
+
+onBeforeUnmount(() => {
+  if (waitTimer !== null) {
+    window.clearInterval(waitTimer)
+    waitTimer = null
+  }
+})
+
+watch(
+  () => assistant.busy,
+  (isBusy) => {
+    if (waitTimer !== null) {
+      window.clearInterval(waitTimer)
+      waitTimer = null
+    }
+    if (isBusy) {
+      waitSeconds.value = 0
+      waitTimer = window.setInterval(() => {
+        waitSeconds.value += 1
+      }, 1000)
+    } else {
+      waitSeconds.value = 0
+    }
+  },
+)
 
 watch(
   () => assistant.turns.length,
@@ -358,7 +385,9 @@ watch(
           </div>
 
           <div v-if="!turn.content && turn.streaming" class="py-1 text-xs text-[var(--text-muted)]">
-            <span class="ds-loading">正在流式生成分析内容…</span>
+            <span class="ds-loading">
+              正在等待模型首字响应{{ waitSeconds > 0 ? `（已等待 ${waitSeconds}s）` : '…' }}
+            </span>
           </div>
           <AssistantMarkdown
             v-else

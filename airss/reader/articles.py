@@ -176,6 +176,8 @@ def _build_where(
     cursor: Cursor | None,
     tag: str | None = None,
     query: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
 ) -> tuple[str, list[object]]:
     clauses: list[str] = [visibility_clause("f")]
     params: list[object] = [user_id]
@@ -231,6 +233,14 @@ def _build_where(
         )
         params.extend([needle, needle, needle, needle])
 
+    if since:
+        clauses.append("a.published_at >= ?")
+        params.append(since)
+
+    if until:
+        clauses.append("a.published_at < ?")
+        params.append(until)
+
     if cursor is not None:
         # 严格小于，与"按 (published_at, id) 倒序"配套。
         # 用行值比较会被 SQLite 优化成单次索引扫描，不要拆成
@@ -253,6 +263,8 @@ async def list_articles(
     page_size: int | None = None,
     tag: str | None = None,
     query: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
 ) -> Page:
     """按范围与过滤条件取一页文章，按发布时间倒序。"""
     size = clamp_page_size(page_size)
@@ -274,6 +286,8 @@ async def list_articles(
         cursor=decoded,
         tag=(tag or "").strip() or None,
         query=(query or "").strip() or None,
+        since=(since or "").strip() or None,
+        until=(until or "").strip() or None,
     )
 
     # 收藏 / 稍后读必须用 INNER JOIN 才能让部分索引当驱动表，见 _SELECT_STATE 的注释
