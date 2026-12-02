@@ -28,31 +28,15 @@
 
 它是一台**阅读仪器**：左侧导航与源树，中间文章列表，右侧正文，第四栏是 AI 助手。四栏宽度可拖拽，尺寸记在本地，刷新后原样回来。桌面端是工作台，窄屏退化成单栏 + 抽屉，同一份代码跑在浏览器与安装到桌面的 PWA 里。
 
-整个服务是**一个进程、一个 SQLite 文件、一个容器镜像**。没有 Redis，没有消息队列，没有外部全文索引服务——需要这些才能成立的功能，都被换成了能在单机内做对的做法（见 [工程取舍](#工程取舍)）。
-
 ### 技术底座
 
-| 层 | 选型 |
-| --- | --- |
-| 后端 | Python 3.13 · FastAPI · uvicorn |
-| 存储 | SQLite（WAL）· 单文件 · 20 张表 |
-| 前端 | Vue 3.5 · Vite 8 · TypeScript 5.9 |
-| 样式 | Tailwind CSS 4 · 自建设计令牌 |
-| 状态 | Pinia · vue-router · ant-design-vue（表单/表格原语） |
-| 交付 | 多阶段 Dockerfile · 单镜像 · 非 root 运行 |
-
-### 工程规模
-
-| 项 | 数量 |
-| --- | --- |
-| Python 模块 | 109 |
-| REST / SSE 端点 | 103 |
-| 数据表 | 20 |
-| 内置 AI 分析 SKILL | 8 |
-| 后端测试用例 | 300+ |
-| 前端测试文件 | 39 |
-
----
+| 层   | 选型                                  |
+| --- | ----------------------------------- |
+| 后端  | Python 3.13 · FastAPI · uvicorn     |
+| 存储  | SQLite（WAL）· 单文件 · 20 张表            |
+| 前端  | Vue 3.5 · Vite 8 · TypeScript 5.9   |
+| 样式  | Tailwind CSS 4 ·                    |
+| 状态  | Pinia · vue-router · ant-design-vue |
 
 ## 界面
 
@@ -69,8 +53,8 @@
 <td width="38%"><img src="docs/images/mobile.png" width="100%" alt="移动端"></td>
 </tr>
 <tr>
-<td><sub>正文按 68ch 行宽排版，顶部悬浮工具栏收纳摘要 / 翻译 / 朗读 / 收藏</sub></td>
-<td><sub>窄屏单栏 + 抽屉导航，安装为 PWA 后可离线读已缓存正文</sub></td>
+<td><sub>正文按 68ch 行宽排版，行高 1.75；引用、小标题与行内代码各有独立的层级</sub></td>
+<td><sub>窄屏单栏阅读 + 悬浮工具栏，安装为 PWA 后可离线读已缓存正文</sub></td>
 </tr>
 </table>
 
@@ -290,10 +274,10 @@ erDiagram
 
 ### 供应商与开关
 
-| 供应商 | 说明 |
-| --- | --- |
+| 供应商                 | 说明                                                |
+| ------------------- | ------------------------------------------------- |
 | `openai_compatible` | 任何 OpenAI 兼容端点：OpenAI、DeepSeek、Moonshot、自建 vLLM 等 |
-| `anthropic` | Anthropic Messages API |
+| `anthropic`         | Anthropic Messages API                            |
 
 六种独立能力各有开关：`summary`、`translate`、`chat`、`batch`、`tagging`、`embedding`。
 
@@ -307,16 +291,16 @@ erDiagram
 
 每个 SKILL 定义一类数据形态的分析视角、输出契约、防幻觉边界与 Markdown 排版规范，前后端共用同一份注册表。
 
-| SKILL | 名称 | 典型用途 |
-| --- | --- | --- |
-| `general_reading` | 通用精读 | 结构梳理、论点提取 |
-| `news_briefing` | 快讯与政策 | 时效事件、政策口径 |
-| `financial_macro` | 财经投研 | 数据与口径、多空对照 |
-| `tech_deep_dive` | 技术架构 | 方案权衡、实现细节 |
-| `academic_research` | 论文研读 | 方法、实验、局限 |
-| `opinion_factcheck` | 观点核查 | 事实与立场分离 |
-| `batch_intelligence` | 情报聚合 | 多篇横向归并 |
-| `kb_evidence_audit` | 知识库循证 | 只依据库内证据作答 |
+| SKILL                | 名称    | 典型用途       |
+| -------------------- | ----- | ---------- |
+| `general_reading`    | 通用精读  | 结构梳理、论点提取  |
+| `news_briefing`      | 快讯与政策 | 时效事件、政策口径  |
+| `financial_macro`    | 财经投研  | 数据与口径、多空对照 |
+| `tech_deep_dive`     | 技术架构  | 方案权衡、实现细节  |
+| `academic_research`  | 论文研读  | 方法、实验、局限   |
+| `opinion_factcheck`  | 观点核查  | 事实与立场分离    |
+| `batch_intelligence` | 情报聚合  | 多篇横向归并     |
+| `kb_evidence_audit`  | 知识库循证 | 只依据库内证据作答  |
 
 助手面板有三种上下文：**当前文章**（以本篇为唯一信源）、**知识库**（跨文档检索 + 引用回链）、**批量分析**（选中多篇横向比较）。三种都走 SSE 流式输出。
 
@@ -417,19 +401,19 @@ curl -X POST http://127.0.0.1:8080/api/admin/ai/test -b cookies.txt
 
 ### 环境变量
 
-| 变量 | 默认 | 说明 |
-| --- | --- | --- |
-| `AIRSS_DATA_DIR` | 必填 | 数据目录，容器内为 `/data` |
-| `AIRSS_PORT` | `8080` | 监听端口 |
-| `AIRSS_HOST` | `0.0.0.0` | 监听地址 |
-| `AIRSS_INSTANCE_NAME` | `AIRSS` | 实例显示名 |
-| `AIRSS_LOG_LEVEL` | `info` | 日志级别 |
-| `AIRSS_SESSION_TTL_DAYS` | `30` | 会话有效期 |
-| `AIRSS_COOKIE_SECURE` | `true` | 会话 Cookie 是否带 `Secure` |
-| `AIRSS_BEHIND_PROXY` | `true` | 是否信任反向代理的 `X-Forwarded-Proto` |
-| `AIRSS_FETCH_CONCURRENCY` | `5` | 同时进行的抓取数（1–32） |
-| `AIRSS_SHUTDOWN_TIMEOUT` | `25` | 收到 SIGTERM 后最长收尾秒数 |
-| `AIRSS_STATIC_DIR` | 自动查找 | 前端产物目录 |
+| 变量                        | 默认        | 说明                            |
+| ------------------------- | --------- | ----------------------------- |
+| `AIRSS_DATA_DIR`          | 必填        | 数据目录，容器内为 `/data`             |
+| `AIRSS_PORT`              | `8080`    | 监听端口                          |
+| `AIRSS_HOST`              | `0.0.0.0` | 监听地址                          |
+| `AIRSS_INSTANCE_NAME`     | `AIRSS`   | 实例显示名                         |
+| `AIRSS_LOG_LEVEL`         | `info`    | 日志级别                          |
+| `AIRSS_SESSION_TTL_DAYS`  | `30`      | 会话有效期                         |
+| `AIRSS_COOKIE_SECURE`     | `true`    | 会话 Cookie 是否带 `Secure`        |
+| `AIRSS_BEHIND_PROXY`      | `true`    | 是否信任反向代理的 `X-Forwarded-Proto` |
+| `AIRSS_FETCH_CONCURRENCY` | `5`       | 同时进行的抓取数（1–32）                |
+| `AIRSS_SHUTDOWN_TIMEOUT`  | `25`      | 收到 SIGTERM 后最长收尾秒数            |
+| `AIRSS_STATIC_DIR`        | 自动查找      | 前端产物目录                        |
 
 解析顺序：**命令行参数 > 环境变量（`AIRSS_` 前缀）> 默认值**。缺失必需项时进程以非零码退出，错误信息会点名具体变量。
 
@@ -450,13 +434,13 @@ docker run -d --name airss \
 
 ### 五条硬约束
 
-| 约束 | 原因 | 做法 |
-| --- | --- | --- |
-| **数据卷落在本地文件系统** | WAL 依赖 `-shm` 的内存映射，放 NFS/SMB 上会报 `disk I/O error` 或静默损坏 | 用本地盘或命名卷 |
-| **备份不要 `cp`** | 直接复制可能拿到不一致的快照 | `sqlite3 airss.db "VACUUM INTO '/备份路径/airss.db'"` |
-| **只能单进程** | 调度器与写连接都是进程内状态，多 worker 会各抓一遍源并争抢同一个数据库文件 | 镜像 `CMD` 写死 `--workers 1`；`WEB_CONCURRENCY` 非 1 时启动直接退出 |
-| **反向代理两处配置** | SSE 需要 `proxy_buffering off`；代理终止 TLS 时要透传 `X-Forwarded-Proto` 并保留 `COOKIE_SECURE=true`，否则登录成功后立刻掉线 | 见 [`docs/deployment.md`](docs/deployment.md) |
-| **停止走优雅退出** | 强制 `docker kill` 会跳过收尾并留下 `-wal` 文件 | 停调度器 → 等在途抓取（≤20s）→ 关写连接触发 WAL checkpoint，由 `AIRSS_SHUTDOWN_TIMEOUT` 控制 |
+| 约束              | 原因                                                                                                  | 做法                                                                      |
+| --------------- | --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| **数据卷落在本地文件系统** | WAL 依赖 `-shm` 的内存映射，放 NFS/SMB 上会报 `disk I/O error` 或静默损坏                                            | 用本地盘或命名卷                                                                |
+| **备份不要 `cp`**   | 直接复制可能拿到不一致的快照                                                                                      | `sqlite3 airss.db "VACUUM INTO '/备份路径/airss.db'"`                       |
+| **只能单进程**       | 调度器与写连接都是进程内状态，多 worker 会各抓一遍源并争抢同一个数据库文件                                                           | 镜像 `CMD` 写死 `--workers 1`；`WEB_CONCURRENCY` 非 1 时启动直接退出                 |
+| **反向代理两处配置**    | SSE 需要 `proxy_buffering off`；代理终止 TLS 时要透传 `X-Forwarded-Proto` 并保留 `COOKIE_SECURE=true`，否则登录成功后立刻掉线 | 见 [`docs/deployment.md`](docs/deployment.md)                            |
+| **停止走优雅退出**     | 强制 `docker kill` 会跳过收尾并留下 `-wal` 文件                                                                 | 停调度器 → 等在途抓取（≤20s）→ 关写连接触发 WAL checkpoint，由 `AIRSS_SHUTDOWN_TIMEOUT` 控制 |
 
 更细的说明（备份与恢复步骤、nginx 片段、AI 配置示例、抓取与退款策略）见 [`docs/deployment.md`](docs/deployment.md)。
 
@@ -508,33 +492,33 @@ cd frontend && npm test     # 前端（vitest + jsdom）
 
 这个项目里值得一看的不是功能列表，而是那些「本可以糊过去、但选了更贵做法」的地方。以下每一条都写在对应模块的文件头里。
 
-| 场景 | 选择 | 理由 |
-| --- | --- | --- |
-| 向量存储格式 | `float32` BLOB | 比 JSON 文本小一个数量级，`np.frombuffer` 零拷贝；万篇级检索从 300ms 降到 80ms |
-| 向量检索 | numpy 暴力余弦 | 10 万以内 50–150ms，近似索引的 C 扩展、索引持久化与召回损失都不划算 |
-| AI 管线调度 | 「查缺口」而非队列表 | 幂等、无租约、无恢复逻辑；进程被杀也只是重算一次，缓存挡住重复花费 |
-| 管线失败语义 | 不回滚入库 | 先能读是主线，标签与向量是增强；两者失败原因不同，不该互相连坐 |
-| 规则引擎 | 只应用第一条命中 | 多条动作会互相打架（一条收藏、一条取消收藏），取第一条至少可预测 |
-| 规则归属 | 按用户隔离 | 同一源被多人订阅时，A 的规则不该影响 B 的未读角标 |
-| 原网页模式 | 服务端取回 + 全量消毒 + `default-src 'none'` | 同源 httpOnly cookie 下执行第三方脚本，等于把整份 API 交出去 |
-| 选择器源 | 只 CSS + `@attr`，不支持任意 XPath | 任意 XPath 的 `document()` 是外部实体入口；CSS 覆盖四个字段已足够 |
-| 脚本源 | 目录内 + 扩展名决定解释器 + 最小环境 | 唯一的代码执行入口，边界写死在一处才好审 |
-| 实时刷新 | 5s 变更序列号轮询 | 比长连接简单，失效粒度精确到「有没有新东西」 |
-| 流式输出 | SSE 而非 WebSocket | 单向流 + 浏览器原生重连，代理侧只需关缓冲 |
-| 进程模型 | 单进程 | 调度器与写连接是进程内状态；多 worker 会重复抓取并争抢同一文件 |
-| 时间存储 | `TEXT` UTC 微秒 `Z` | 字符串排序即时间排序，索引可直接服务 `ORDER BY` |
-| 正文渲染 | 微墨渲染 + 动态粗体豁免 | 静态选择器会漏掉 `<th>`、行内 `font-weight:600` 与可变字体，叠墨后笔画膨胀 |
+| 场景      | 选择                                  | 理由                                                       |
+| ------- | ----------------------------------- | -------------------------------------------------------- |
+| 向量存储格式  | `float32` BLOB                      | 比 JSON 文本小一个数量级，`np.frombuffer` 零拷贝；万篇级检索从 300ms 降到 80ms |
+| 向量检索    | numpy 暴力余弦                          | 10 万以内 50–150ms，近似索引的 C 扩展、索引持久化与召回损失都不划算                |
+| AI 管线调度 | 「查缺口」而非队列表                          | 幂等、无租约、无恢复逻辑；进程被杀也只是重算一次，缓存挡住重复花费                        |
+| 管线失败语义  | 不回滚入库                               | 先能读是主线，标签与向量是增强；两者失败原因不同，不该互相连坐                          |
+| 规则引擎    | 只应用第一条命中                            | 多条动作会互相打架（一条收藏、一条取消收藏），取第一条至少可预测                         |
+| 规则归属    | 按用户隔离                               | 同一源被多人订阅时，A 的规则不该影响 B 的未读角标                              |
+| 原网页模式   | 服务端取回 + 全量消毒 + `default-src 'none'` | 同源 httpOnly cookie 下执行第三方脚本，等于把整份 API 交出去                |
+| 选择器源    | 只 CSS + `@attr`，不支持任意 XPath         | 任意 XPath 的 `document()` 是外部实体入口；CSS 覆盖四个字段已足够            |
+| 脚本源     | 目录内 + 扩展名决定解释器 + 最小环境               | 唯一的代码执行入口，边界写死在一处才好审                                     |
+| 实时刷新    | 5s 变更序列号轮询                          | 比长连接简单，失效粒度精确到「有没有新东西」                                   |
+| 流式输出    | SSE 而非 WebSocket                    | 单向流 + 浏览器原生重连，代理侧只需关缓冲                                   |
+| 进程模型    | 单进程                                 | 调度器与写连接是进程内状态；多 worker 会重复抓取并争抢同一文件                      |
+| 时间存储    | `TEXT` UTC 微秒 `Z`                   | 字符串排序即时间排序，索引可直接服务 `ORDER BY`                            |
+| 正文渲染    | 微墨渲染 + 动态粗体豁免                       | 静态选择器会漏掉 `<th>`、行内 `font-weight:600` 与可变字体，叠墨后笔画膨胀       |
 
 ---
 
 ## 文档
 
-| 文件 | 内容 |
-| --- | --- |
-| [`PRODUCT.md`](PRODUCT.md) | 产品事实：平台、角色、核心流程、边界 |
-| [`design.md`](design.md) | 设计规范：色彩、字阶、间距、圆角、阴影、组件 |
+| 文件                                         | 内容                            |
+| ------------------------------------------ | ----------------------------- |
+| [`PRODUCT.md`](PRODUCT.md)                 | 产品事实：平台、角色、核心流程、边界            |
+| [`design.md`](design.md)                   | 设计规范：色彩、字阶、间距、圆角、阴影、组件        |
 | [`docs/deployment.md`](docs/deployment.md) | 部署细节：数据卷、备份恢复、反代片段、AI 配置、抓取策略 |
-| [`openspec/`](openspec) | 变更提案与规格（delta spec） |
+| [`openspec/`](openspec)                    | 变更提案与规格（delta spec）           |
 
 ---
 
